@@ -97,6 +97,10 @@ class EbayBooksScraper(BaseBookScraper):
         self.default_currency = default_currency
 
     async def fetch_offers(self) -> list[BookOffer]:
+        allowed, skip_reason = settings.should_run_strict_waf()
+        if not allowed:
+            self._mark_skipped(f"{skip_reason} (eBay datacenter IP block)")
+            return []
         queries = ("9785170596270", "Коралина Гейман")
         offers: list[BookOffer] = []
         any_200 = False
@@ -378,6 +382,7 @@ EU_GENERIC_BOARD_CONFIGS: tuple[GenericBoardConfig, ...] = (
         link_pattern=r"/skelbimai/.*-\d+\.html",
         default_currency="EUR",
         interval_minutes=15,
+        requires_strict_waf=True,
     ),
     GenericBoardConfig(
         source_name="ss.com",
@@ -390,6 +395,7 @@ EU_GENERIC_BOARD_CONFIGS: tuple[GenericBoardConfig, ...] = (
         default_currency="EUR",
         interval_minutes=15,
         is_book_category=True,
+        requires_strict_waf=True,
     ),
     GenericBoardConfig(
         source_name="aukro.cz",
@@ -485,6 +491,7 @@ EU_GENERIC_BOARD_CONFIGS: tuple[GenericBoardConfig, ...] = (
         default_currency="EUR",
         interval_minutes=30,
         is_book_category=True,
+        requires_strict_waf=True,
         require_title_match=True,
     ),
 )
