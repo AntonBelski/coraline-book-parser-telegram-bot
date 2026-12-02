@@ -150,6 +150,7 @@ def test_workflow_session_stats_summary() -> None:
     assert "ay.by" in txt and "1/2" in txt
     assert "alib.ru" in txt  # SKIP counts as FAILURE
     assert "SITES WITH ERRORS     : 2" in txt
+    assert [r["site"] for r in stats.get_site_rows()] == ["alib.ru", "ay.by", "kufar.by"]
     assert "| `kufar.by` |" in md
 
 
@@ -472,5 +473,62 @@ def test_sticky_proxy_per_pass(monkeypatch: pytest.MonkeyPatch) -> None:
     assert first in settings.ru_proxy_urls
     for _ in range(10):
         assert client._choose_proxy(prefer_ru=True) == first
+    rotated = client.rotate_ru_proxy()
+    assert rotated in settings.ru_proxy_urls and rotated != first
     client.clear_cache()
     assert client._sticky_ru_proxy is None
+
+
+@pytest.mark.asyncio
+async def test_digital_books_rejected_and_avito_partial_failure(monkeypatch: pytest.MonkeyPatch) -> None:
+    from book_bot.scrapers.russia import AvitoScraper
+
+    p1 = score_book_probability(
+        "Сообщество живых теней. Книга первая. Каролина Цифровая книга",
+        "Цифровой",
+        is_book_category=True,
+        allow_karolina_typo=True,
+    )
+    p2 = score_book_probability(
+        "Вареники «Каролина на Хэллоуин» Цифровая книга",
+        "Цифровой",
+        is_book_category=True,
+        allow_karolina_typo=True,
+    )
+    assert not p1.accepted and not p2.accepted
+
+    sample_html = """
+    <div data-marker="item" data-item-id="8501153588">
+      <a data-marker="item-title" href="/moskva/knigi/karolina_cifrovaya_8501153588?context=abc">
+        <span itemprop="name">Сообщество живых теней. Книга первая. Каролина Цифровая книга</span>
+      </a>
+      <span data-marker="item-price" content="480">480 ₽</span>
+      <span data-marker="item-location">Цифровой</span>
+    </div>
+    <div data-marker="item" data-item-id="999000111">
+      <a data-marker="item-title" href="/moskva/knigi/koralina_2009_astrel_999000111?context=xyz">
+        <span itemprop="name">Коралина Нил Гейман 2009 Астрель</span>
+      </a>
+      <span data-marker="item-price" content="900">900 ₽</span>
+      <span data-marker="item-location">Москва</span>
+    </div>
+    """
+    sc = AvitoScraper()
+
+    async def fake_fetch(state, url, referer):
+        if "978-5-17-059627-0" in url or "978-5-271-24001-0" in url or "q=%D0%9A%D0%BE%D1%80%D0%B0%D0%BB%D0%B8%D0%BD%D0%B0" in url:
+            return 429, ""
+        return 200, sample_html
+
+    async def fast_sleep(_sec: float) -> None:
+        return None
+
+    monkeypatch.setattr(sc, "_fetch_avito_page", fake_fetch)
+    monkeypatch.setattr("book_bot.scrapers.russia.asyncio.sleep", fast_sleep)
+
+    rep = await sc.scrape_with_report()
+    assert rep.success is False
+    assert "3/4 queries failed" in (rep.error_message or "")
+    assert len(rep.offers) == 1
+    assert rep.offers[0].external_id == "999000111"
+    assert "?" not in rep.offers[0].url

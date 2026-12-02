@@ -63,6 +63,18 @@ NON_BOOK_TOY_OR_MERCH_KEYWORDS: tuple[str, ...] = (
     "alpaki",
     "filiżanka",
     "korale",
+    "цифровая книга",
+    "цифровой",
+    "электронная книга",
+    "электронный вариант",
+    "в электронном виде",
+    "электронная версия",
+    "ebook",
+    "e-book",
+    "epub",
+    "fb2",
+    "mobi",
+    "литрес",
 )
 
 STOP_KEYWORDS: tuple[str, ...] = NON_BOOK_TOY_OR_MERCH_KEYWORDS + (

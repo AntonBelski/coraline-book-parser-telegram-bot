@@ -135,7 +135,7 @@ class WorkflowSessionStats:
                     "last_error": str(s["last_error"]),
                 }
             )
-        rows.sort(key=lambda r: (-float(r["success_rate"]), -int(r["attempts"]), str(r["site"])))
+        rows.sort(key=lambda r: (str(r["site"]).lower(), -float(r["success_rate"]), -int(r["attempts"])))
         return rows
 
     def format_text_summary(self) -> str:

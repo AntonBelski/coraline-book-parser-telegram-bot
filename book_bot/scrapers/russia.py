@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import random
 import re
 from urllib.parse import quote
 from bs4 import BeautifulSoup
@@ -14,18 +15,100 @@ from book_bot.scrapers.base import (
     is_waf_challenge_page,
     parse_price_number,
 )
-from book_bot.services.http_client import http_client
+from book_bot.services.http_client import BROWSER_PROFILES, HAS_CURL_CFFI, http_client
+
+if HAS_CURL_CFFI:
+    from curl_cffi.requests import AsyncSession as CurlAsyncSession
+else:
+    CurlAsyncSession = None  # type: ignore[assignment,misc]
 
 
 class AvitoScraper(BaseBookScraper):
     """
     Avito.ru Books & Magazines scraper sorted by date (`s=104`).
-    Includes explicit search for 'Каролина' (typo) in the same Books section as requested.
+    Uses a persistent cookie session, realistic navigation headers, polite inter-query
+    delays, and RU residential proxy + TLS profile rotation on 429/403 blocks.
     """
 
     source_name = "avito.ru"
     region = "RU"
     interval_minutes = 5
+
+    @staticmethod
+    def _avito_headers(ua: str, referer: str) -> dict[str, str]:
+        return {
+            "User-Agent": ua,
+            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
+            "Accept-Language": "ru-RU,ru;q=0.9,en-US;q=0.5,en;q=0.3",
+            "Referer": referer,
+            "Upgrade-Insecure-Requests": "1",
+            "Sec-Fetch-Dest": "document",
+            "Sec-Fetch-Mode": "navigate",
+            "Sec-Fetch-Site": "same-origin",
+            "Sec-Fetch-User": "?1",
+        }
+
+    async def _close_avito_session(self, state: dict) -> None:
+        sess = state.pop("session", None)
+        if sess is not None:
+            try:
+                await sess.close()
+            except Exception:
+                pass
+
+    async def _fetch_avito_page(self, state: dict, url: str, referer: str) -> tuple[int, str]:
+        if not HAS_CURL_CFFI or CurlAsyncSession is None:
+            st, html, _ = await http_client.get_text(
+                url,
+                headers={"Accept-Language": "ru-RU,ru;q=0.9", "Referer": referer},
+                prefer_ru_proxy=True,
+                use_cf_worker_on_block=False,
+                use_jina_html_on_block=False,
+                use_cache=False,
+                timeout=25.0,
+            )
+            return st, html
+
+        last_status = 0
+        for attempt in range(3):
+            prof_idx = int(state.get("prof_idx", 0)) % len(BROWSER_PROFILES)
+            impersonate, ua = BROWSER_PROFILES[prof_idx]
+            if state.get("session") is None:
+                state["session"] = CurlAsyncSession(
+                    impersonate=impersonate,
+                    proxy=state.get("proxy"),
+                    timeout=25.0,
+                )
+            sess = state["session"]
+            http_client.record_external_call(url)
+            status = 0
+            text = ""
+            try:
+                resp = await sess.get(
+                    url,
+                    headers=self._avito_headers(ua, referer),
+                    allow_redirects=True,
+                )
+                status = int(resp.status_code)
+                text = resp.text or ""
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                status = 0
+                text = ""
+
+            last_status = status
+            if status == 200 and text and not is_waf_challenge_page(text):
+                return 200, text
+
+            if attempt < 2:
+                await self._close_avito_session(state)
+                backoff = random.uniform(6.0, 9.0) if attempt == 0 else random.uniform(9.0, 13.0)
+                await asyncio.sleep(backoff)
+                state["proxy"] = http_client.rotate_ru_proxy()
+                state["prof_idx"] = (prof_idx + 1) % len(BROWSER_PROFILES)
+
+        return last_status, ""
 
     async def fetch_offers(self) -> list[BookOffer]:
         allowed, skip_reason = settings.should_run_avito()
@@ -40,88 +123,79 @@ class AvitoScraper(BaseBookScraper):
             ("978-5-271-24001-0", False),
         )
         offers: list[BookOffer] = []
-        any_200 = False
-        last_err = "unknown"
+        failed_queries: list[str] = []
+        session_state: dict = {
+            "session": None,
+            "proxy": http_client.get_active_ru_proxy(),
+            "prof_idx": 0,
+        }
+        prev_referer = "https://www.avito.ru/"
 
-        ru_headers = {"Accept-Language": "ru-RU,ru;q=0.9"}
-        for q, is_karolina_typo in query_specs:
-            url = f"https://www.avito.ru/all/knigi_i_zhurnaly?q={quote(q)}&s=104"
-            self._record_url(url)
-            status, html, _ = await http_client.get_text(
-                url,
-                headers=ru_headers,
-                prefer_ru_proxy=True,
-                use_cf_worker_on_block=False,
-                use_jina_html_on_block=False,
-                prefer_profile_order=(0, 1),
-                timeout=25.0,
-            )
-            if status in (429, 439):
-                await asyncio.sleep(3.0)
-                status, html, _ = await http_client.get_text(
-                    url,
-                    headers=ru_headers,
-                    prefer_ru_proxy=True,
-                    use_cf_worker_on_block=False,
-                    use_jina_html_on_block=False,
-                    prefer_profile_order=(1, 0),
-                    use_cache=False,
-                    timeout=25.0,
-                )
-            if status != 200 or not html or is_waf_challenge_page(html):
-                last_err = f"HTTP {status} / IP-WAF on {url}"
-                continue
-            any_200 = True
+        try:
+            for q_idx, (q, is_karolina_typo) in enumerate(query_specs):
+                if q_idx > 0:
+                    await asyncio.sleep(random.uniform(3.5, 5.5))
+                url = f"https://www.avito.ru/all/knigi_i_zhurnaly?q={quote(q)}&s=104"
+                self._record_url(url)
+                status, html = await self._fetch_avito_page(session_state, url, prev_referer)
+                prev_referer = url
 
-            soup = BeautifulSoup(html, "lxml")
-            cards = soup.select("[data-marker='item']")
-            for idx, card in enumerate(cards):
-                title_el = card.select_one("[itemprop='name'], [data-marker='item-title']")
-                link_el = card.select_one("a[data-marker='item-title'], a[itemprop='url']")
-                if not title_el or not link_el:
+                if status != 200 or not html or is_waf_challenge_page(html):
+                    failed_queries.append(f"{q} (HTTP {status})")
                     continue
-                title = " ".join(title_el.get_text(" ").split())
-                href = str(link_el.get("href") or "").strip()
-                if not title or not href:
-                    continue
-                full_url = href if href.startswith("http") else f"https://www.avito.ru{href}"
-                ext_id = str(card.get("data-item-id") or "")
-                if not ext_id:
-                    m = re.search(r"_(\d+)(?:\?|$)", full_url)
-                    ext_id = m.group(1) if m else f"avito-{idx}"
 
-                price_el = card.select_one("[itemprop='price'], [data-marker='item-price']")
-                price_val = None
-                if price_el:
-                    raw_p = str(price_el.get("content") or price_el.get_text(" ", strip=True))
-                    price_val = parse_price_number(raw_p)
+                soup = BeautifulSoup(html, "lxml")
+                cards = soup.select("[data-marker='item']")
+                for idx, card in enumerate(cards):
+                    title_el = card.select_one("[itemprop='name'], [data-marker='item-title']")
+                    link_el = card.select_one("a[data-marker='item-title'], a[itemprop='url']")
+                    if not title_el or not link_el:
+                        continue
+                    title = " ".join(title_el.get_text(" ").split())
+                    href = str(link_el.get("href") or "").strip()
+                    if not title or not href:
+                        continue
+                    full_url = (href if href.startswith("http") else f"https://www.avito.ru{href}").split("?")[0]
+                    ext_id = str(card.get("data-item-id") or "")
+                    if not ext_id:
+                        m = re.search(r"_(\d+)(?:\?|$)", full_url)
+                        ext_id = m.group(1) if m else f"avito-{idx}"
 
-                desc_el = card.select_one("[class*='description'], [itemprop='description']")
-                desc = " ".join(desc_el.get_text(" ").split()) if desc_el else ""
-                loc_el = card.select_one("[data-marker='item-location'], [class*='geo']")
-                loc = " ".join(loc_el.get_text(" ").split()) if loc_el else "Россия"
+                    price_el = card.select_one("[itemprop='price'], [data-marker='item-price']")
+                    price_val = None
+                    if price_el:
+                        raw_p = str(price_el.get("content") or price_el.get_text(" ", strip=True))
+                        price_val = parse_price_number(raw_p)
 
-                off = build_classified_offer(
-                    title=title,
-                    description=desc,
-                    source=self.source_name,
-                    region=self.region,
-                    url=full_url,
-                    external_id=ext_id,
-                    price_amount=price_val,
-                    currency="RUB",
-                    location=loc,
-                    query_used=q,
-                    is_book_category=True,
-                    allow_karolina_typo=is_karolina_typo,
-                )
-                if off:
-                    offers.append(off)
+                    desc_el = card.select_one("[class*='description'], [itemprop='description']")
+                    desc = " ".join(desc_el.get_text(" ").split()) if desc_el else ""
+                    loc_el = card.select_one("[data-marker='item-location'], [class*='geo']")
+                    loc = " ".join(loc_el.get_text(" ").split()) if loc_el else "Россия"
 
-        if not any_200:
+                    off = build_classified_offer(
+                        title=title,
+                        description=f"{desc} | {loc}".strip(" |") if desc else loc,
+                        source=self.source_name,
+                        region=self.region,
+                        url=full_url,
+                        external_id=ext_id,
+                        price_amount=price_val,
+                        currency="RUB",
+                        location=loc,
+                        query_used=q,
+                        is_book_category=True,
+                        allow_karolina_typo=is_karolina_typo,
+                    )
+                    if off:
+                        offers.append(off)
+        finally:
+            await self._close_avito_session(session_state)
+
+        if failed_queries:
+            err = f"{len(failed_queries)}/{len(query_specs)} queries failed: {', '.join(failed_queries)}"
             if not settings.ru_proxy_urls:
-                last_err += " [add RU_PROXY_URLS secret with RU residential proxy]"
-            self._record_failure(last_err)
+                err += " [add RU_PROXY_URLS secret with RU residential proxy]"
+            self._record_failure(err)
         else:
             self.last_error = None
         return offers

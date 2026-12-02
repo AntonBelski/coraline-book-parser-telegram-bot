@@ -112,6 +112,20 @@ class AntiBlockHttpClient:
             return self._sticky_proxy
         return None
 
+    def get_active_ru_proxy(self) -> str | None:
+        return self._choose_proxy(prefer_ru=True)
+
+    def rotate_ru_proxy(self) -> str | None:
+        if not settings.ru_proxy_urls:
+            self._sticky_ru_proxy = None
+            return None
+        if len(settings.ru_proxy_urls) == 1:
+            self._sticky_ru_proxy = settings.ru_proxy_urls[0]
+            return self._sticky_ru_proxy
+        candidates = [p for p in settings.ru_proxy_urls if p != self._sticky_ru_proxy]
+        self._sticky_ru_proxy = random.choice(candidates or settings.ru_proxy_urls)
+        return self._sticky_ru_proxy
+
     def _build_target_url_and_headers(
         self,
         url: str,
