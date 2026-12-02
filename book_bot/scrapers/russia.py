@@ -1,0 +1,433 @@
+from __future__ import annotations
+
+import asyncio
+import re
+from urllib.parse import quote
+from bs4 import BeautifulSoup
+
+from book_bot.config import settings
+from book_bot.models import BookOffer
+from book_bot.scrapers.base import (
+    BaseBookScraper,
+    build_classified_offer,
+    detect_currency,
+    is_waf_challenge_page,
+    parse_price_number,
+)
+from book_bot.services.http_client import http_client
+
+
+class AvitoScraper(BaseBookScraper):
+    """
+    Avito.ru Books & Magazines scraper sorted by date (`s=104`).
+    Includes explicit search for 'Каролина' (typo) in the same Books section as requested.
+    """
+
+    source_name = "avito.ru"
+    region = "RU"
+    interval_minutes = 5
+
+    async def fetch_offers(self) -> list[BookOffer]:
+        if not settings.enable_avito_scraper:
+            self._mark_skipped("ENABLE_AVITO_SCRAPER=false")
+            return []
+
+        query_specs: tuple[tuple[str, bool], ...] = (
+            ("Коралина", False),
+            ("Каролина", True),
+            ("978-5-17-059627-0", False),
+            ("978-5-271-24001-0", False),
+        )
+        offers: list[BookOffer] = []
+        any_200 = False
+        last_err = "unknown"
+
+        for q, is_karolina_typo in query_specs:
+            url = f"https://www.avito.ru/all/knigi_i_zhurnaly?q={quote(q)}&s=104"
+            self._record_url(url)
+            status, html, _ = await http_client.get_text(
+                url,
+                prefer_ru_proxy=True,
+                use_jina_html_on_block=False,
+                prefer_profile_order=(0, 1),
+                timeout=22.0,
+            )
+            if status in (429, 439):
+                await asyncio.sleep(3.0)
+                status, html, _ = await http_client.get_text(
+                    url,
+                    prefer_ru_proxy=True,
+                    use_jina_html_on_block=False,
+                    prefer_profile_order=(1, 0),
+                    use_cache=False,
+                    timeout=22.0,
+                )
+            if status != 200 or not html or is_waf_challenge_page(html):
+                last_err = f"HTTP {status} / IP-WAF on {url}"
+                continue
+            any_200 = True
+
+            soup = BeautifulSoup(html, "lxml")
+            cards = soup.select("[data-marker='item']")
+            for idx, card in enumerate(cards):
+                title_el = card.select_one("[itemprop='name'], [data-marker='item-title']")
+                link_el = card.select_one("a[data-marker='item-title'], a[itemprop='url']")
+                if not title_el or not link_el:
+                    continue
+                title = " ".join(title_el.get_text(" ").split())
+                href = str(link_el.get("href") or "").strip()
+                if not title or not href:
+                    continue
+                full_url = href if href.startswith("http") else f"https://www.avito.ru{href}"
+                ext_id = str(card.get("data-item-id") or "")
+                if not ext_id:
+                    m = re.search(r"_(\d+)(?:\?|$)", full_url)
+                    ext_id = m.group(1) if m else f"avito-{idx}"
+
+                price_el = card.select_one("[itemprop='price'], [data-marker='item-price']")
+                price_val = None
+                if price_el:
+                    raw_p = str(price_el.get("content") or price_el.get_text(" ", strip=True))
+                    price_val = parse_price_number(raw_p)
+
+                desc_el = card.select_one("[class*='description'], [itemprop='description']")
+                desc = " ".join(desc_el.get_text(" ").split()) if desc_el else ""
+                loc_el = card.select_one("[data-marker='item-location'], [class*='geo']")
+                loc = " ".join(loc_el.get_text(" ").split()) if loc_el else "Россия"
+
+                off = build_classified_offer(
+                    title=title,
+                    description=desc,
+                    source=self.source_name,
+                    region=self.region,
+                    url=full_url,
+                    external_id=ext_id,
+                    price_amount=price_val,
+                    currency="RUB",
+                    location=loc,
+                    query_used=q,
+                    is_book_category=True,
+                    allow_karolina_typo=is_karolina_typo,
+                )
+                if off:
+                    offers.append(off)
+
+        if not any_200:
+            self._record_failure(last_err)
+        else:
+            self.last_error = None
+        return offers
+
+
+class FarpostScraper(BaseBookScraper):
+    """FarPost.ru Books & Hobbies (Siberia & Russian Far East)."""
+
+    source_name = "farpost.ru"
+    region = "RU"
+    interval_minutes = 5
+
+    async def fetch_offers(self) -> list[BookOffer]:
+        urls = (
+            ("Коралина", f"https://www.farpost.ru/vladivostok/hobby/books/?query={quote('Коралина')}"),
+            ("Коралина (все)", f"https://www.farpost.ru/hobby/?query={quote('Коралина')}"),
+        )
+        offers: list[BookOffer] = []
+        any_200 = False
+
+        for q, url in urls:
+            self._record_url(url)
+            status, html, _ = await http_client.get_text(url, prefer_ru_proxy=True)
+            if status != 200 or not html or is_waf_challenge_page(html):
+                self._record_failure(f"HTTP {status} on {url}")
+                continue
+            any_200 = True
+
+            soup = BeautifulSoup(html, "lxml")
+            for idx, row in enumerate(soup.select(".bull-item, [data-bulletin-id], tr.bull-list-item-js")):
+                a = row.select_one("a.bulletinLink, a[href*='/hobby/']")
+                if not a:
+                    continue
+                title = " ".join(a.get_text(" ").split())
+                href = str(a.get("href") or "").strip()
+                if not title or not href:
+                    continue
+                full_url = href if href.startswith("http") else f"https://www.farpost.ru{href}"
+                ext_id = str(row.get("data-bulletin-id") or f"fp-{idx}")
+                p_el = row.select_one(".price-block__price, [data-role='price']")
+                p_txt = p_el.get_text(" ", strip=True) if p_el else ""
+                ctx = " ".join(row.get_text(" ").split())
+
+                off = build_classified_offer(
+                    title=title,
+                    description=ctx,
+                    source=self.source_name,
+                    region=self.region,
+                    url=full_url,
+                    external_id=ext_id,
+                    raw_price_text=p_txt,
+                    currency="RUB",
+                    location="РФ (FarPost)",
+                    query_used=q,
+                    is_book_category=True,
+                )
+                if off:
+                    offers.append(off)
+
+        if any_200:
+            self.last_error = None
+        return offers
+
+
+class LiveLibBookswapScraper(BaseBookScraper):
+    """LiveLib.ru reader bookswap / sale listings."""
+
+    source_name = "livelib.ru"
+    region = "RU"
+    interval_minutes = 15
+
+    async def fetch_offers(self) -> list[BookOffer]:
+        url = f"https://www.livelib.ru/bookswap?filter[search]={quote('Коралина')}"
+        self._record_url(url)
+        status, html, _ = await http_client.get_text(url, prefer_profile_order=(1, 0))
+        if status != 200 or not html or is_waf_challenge_page(html):
+            self._record_failure(f"HTTP {status} on {url}")
+            return []
+
+        soup = BeautifulSoup(html, "lxml")
+        offers: list[BookOffer] = []
+        for idx, card in enumerate(soup.select(".bookswap-item, .brow-book, [id^='bookswap']")):
+            ctx = " ".join(card.get_text(" ").split())
+            if "коралин" not in ctx.lower():
+                continue
+            swap_a = card.select_one("a[href*='/bookswap/']")
+            book_a = card.select_one("a[href*='/book/']")
+            if not swap_a or not book_a:
+                continue
+            href = str(swap_a.get("href") or "").strip()
+            full_url = href if href.startswith("http") else f"https://www.livelib.ru{href}"
+            m = re.search(r"/bookswap/(\d+)", href)
+            ext_id = m.group(1) if m else f"ll-{idx}"
+            title = " ".join(book_a.get_text(" ").split()) or ctx[:90]
+            date_txt = " ".join(swap_a.get_text(" ").split())
+            # Only parse explicit ruble price if seller specified one (avoid parsing dates or swap counts)
+            pm = re.search(r"(\d[\d\s]*)\s*(?:₽|руб\.?)", ctx, re.I)
+            price_val = parse_price_number(pm.group(1)) if pm else None
+            off = build_classified_offer(
+                title=title,
+                description=f"{ctx} ({date_txt})",
+                source=self.source_name,
+                region=self.region,
+                url=full_url,
+                external_id=ext_id,
+                price_amount=price_val,
+                currency="RUB",
+                location="LiveLib Книгообмен",
+                query_used="Коралина",
+                published_at=date_txt,
+                is_book_category=True,
+            )
+            if off:
+                offers.append(off)
+        return offers
+
+
+class RuslaniaScraper(BaseBookScraper):
+    """Ruslania.com (Finland) Russian-language books with EU/worldwide shipping."""
+
+    source_name = "ruslania.com"
+    region = "EU"
+    interval_minutes = 60
+
+    async def fetch_offers(self) -> list[BookOffer]:
+        urls = (
+            ("978-5-17-059627-0", "https://ruslania.com/ru/search/general/?q=978-5-17-059627-0"),
+            ("Коралина", f"https://ruslania.com/ru/search/general/?q={quote('Коралина')}"),
+        )
+        offers: list[BookOffer] = []
+        any_200 = False
+        for q, url in urls:
+            self._record_url(url)
+            status, html, _ = await http_client.get_text(url)
+            if status != 200 or not html or is_waf_challenge_page(html):
+                self._record_failure(f"HTTP {status} on {url}")
+                continue
+            any_200 = True
+            soup = BeautifulSoup(html, "lxml")
+            for idx, a in enumerate(soup.select("a[href*='/ru/knigi/']")):
+                href = str(a.get("href") or "").strip()
+                if not re.search(r"/ru/knigi/\d+", href):
+                    continue
+                title = " ".join(a.get_text(" ").split())
+                if not title:
+                    continue
+                parent = a.find_parent("li") or a.find_parent("article") or a.find_parent("div") or a
+                ctx = " ".join(parent.get_text(" ").split())
+                if "нет в наличии" in ctx.lower() or "out of stock" in ctx.lower():
+                    continue
+                # Storefront listing must actually show a price (skip archived catalog stubs)
+                pm = re.search(r"(\d+[.,]\d{2})\s*€", ctx)
+                if not pm:
+                    continue
+                price_val = parse_price_number(pm.group(1))
+                full_url = href if href.startswith("http") else f"https://ruslania.com{href}"
+                m = re.search(r"/ru/knigi/(\d+)", href)
+                ext_id = m.group(1) if m else f"rus-{idx}"
+                off = build_classified_offer(
+                    title=title,
+                    description=ctx,
+                    source=self.source_name,
+                    region=self.region,
+                    url=full_url,
+                    external_id=ext_id,
+                    price_amount=price_val,
+                    currency="EUR",
+                    location="Финляндия (доставка по ЕС)",
+                    query_used=q,
+                    is_book_category=True,
+                )
+                if off:
+                    offers.append(off)
+        if any_200:
+            self.last_error = None
+        return offers
+
+
+class KnizkinDomScraper(BaseBookScraper):
+    """KniżkinDom (Warsaw) Russian-language bookstore."""
+
+    source_name = "knizkindom.pl"
+    region = "PL"
+    interval_minutes = 60
+
+    async def fetch_offers(self) -> list[BookOffer]:
+        url = f"https://knizkindom.pl/?s={quote('Коралина')}&post_type=product"
+        self._record_url(url)
+        status, html, _ = await http_client.get_text(url)
+        if status != 200 or not html or is_waf_challenge_page(html):
+            self._record_failure(f"HTTP {status} on {url}")
+            return []
+
+        soup = BeautifulSoup(html, "lxml")
+        offers: list[BookOffer] = []
+        for idx, card in enumerate(soup.select("li.product, article.product, .product-small")):
+            a = card.select_one("a[href*='/product/'], a.woocommerce-LoopProduct-link")
+            if not a:
+                continue
+            href = str(a.get("href") or "").strip()
+            ctx = " ".join(card.get_text(" ").split())
+            if "brak w magazynie" in ctx.lower() or "нет в наличии" in ctx.lower():
+                continue
+            title_el = card.select_one("h2, .woocommerce-loop-product__title, .name")
+            title = " ".join(title_el.get_text(" ").split()) if title_el else ctx[:90]
+            ext_id = re.sub(r"[^a-zA-Z0-9_-]", "", href.rstrip("/").split("/")[-1]) or f"kd-{idx}"
+            off = build_classified_offer(
+                title=title,
+                description=ctx,
+                source=self.source_name,
+                region=self.region,
+                url=href,
+                external_id=ext_id,
+                raw_price_text=ctx,
+                currency="PLN",
+                location="Варшава (Польша)",
+                query_used="Коралина",
+                is_book_category=True,
+            )
+            if off:
+                offers.append(off)
+        return offers
+
+
+class AlibRuScraper(BaseBookScraper):
+    """Alib.ru antiquarian aggregator (optional; guarded by DDoS-Guard on datacenter IPs)."""
+
+    source_name = "alib.ru"
+    region = "RU"
+    interval_minutes = 15
+
+    async def fetch_offers(self) -> list[BookOffer]:
+        if not settings.enable_strict_waf_sites:
+            self._mark_skipped("ENABLE_STRICT_WAF_SITES=false (DDoS-Guard)")
+            return []
+
+        url = f"https://www.alib.ru/find3.php4?tfind={quote('Коралина Гейман')}"
+        self._record_url(url)
+        status, html, _ = await http_client.get_text(url, prefer_ru_proxy=True)
+        if status != 200 or not html or is_waf_challenge_page(html):
+            self._record_failure(f"HTTP {status} / DDoS-Guard on {url}")
+            return []
+
+        soup = BeautifulSoup(html, "lxml")
+        offers: list[BookOffer] = []
+        for idx, p_tag in enumerate(soup.select("p")):
+            txt = " ".join(p_tag.get_text(" ").split())
+            if "коралина" not in txt.lower() or "цена" not in txt.lower():
+                continue
+            a = p_tag.select_one("a[href]")
+            href = str(a.get("href")) if a else url
+            full_url = href if href.startswith("http") else f"https://www.alib.ru/{href.lstrip('/')}"
+            off = build_classified_offer(
+                title=txt[:120],
+                description=txt,
+                source=self.source_name,
+                region=self.region,
+                url=full_url,
+                external_id=f"alib-{idx}-{abs(hash(txt)) % 1000000}",
+                raw_price_text=txt,
+                currency="RUB",
+                location="Россия (Alib.ru)",
+                query_used="Коралина Гейман",
+                is_book_category=True,
+            )
+            if off:
+                offers.append(off)
+        return offers
+
+
+class MeshokScraper(BaseBookScraper):
+    """Meshok.net auction (optional; guarded by Cloudflare JS challenge)."""
+
+    source_name = "meshok.net"
+    region = "RU"
+    interval_minutes = 15
+
+    async def fetch_offers(self) -> list[BookOffer]:
+        if not settings.enable_strict_waf_sites:
+            self._mark_skipped("ENABLE_STRICT_WAF_SITES=false (Cloudflare)")
+            return []
+
+        url = f"https://meshok.net/listing?search={quote('Коралина Гейман')}"
+        self._record_url(url)
+        status, html, _ = await http_client.get_text(url, prefer_ru_proxy=True)
+        if status != 200 or not html or len(html) < 12000 or is_waf_challenge_page(html):
+            self._record_failure(f"HTTP {status} / Cloudflare on {url}")
+            return []
+
+        soup = BeautifulSoup(html, "lxml")
+        offers: list[BookOffer] = []
+        for idx, a in enumerate(soup.select("a[href*='/item/']")):
+            href = str(a.get("href") or "").strip()
+            title = " ".join(a.get_text(" ").split())
+            if not title:
+                continue
+            parent = a.find_parent("div") or a
+            ctx = " ".join(parent.get_text(" ").split())
+            m = re.search(r"/item/(\d+)", href)
+            ext_id = m.group(1) if m else f"meshok-{idx}"
+            full_url = href if href.startswith("http") else f"https://meshok.net{href}"
+            off = build_classified_offer(
+                title=title,
+                description=ctx,
+                source=self.source_name,
+                region=self.region,
+                url=full_url,
+                external_id=ext_id,
+                raw_price_text=ctx,
+                currency="RUB",
+                location="Россия (Мешок)",
+                query_used="Коралина Гейман",
+                is_book_category=True,
+            )
+            if off:
+                offers.append(off)
+        return offers

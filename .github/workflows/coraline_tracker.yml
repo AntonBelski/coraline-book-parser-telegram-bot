@@ -1,0 +1,83 @@
+name: Coraline Book Tracker (RU / BY / PL / EU)
+
+on:
+  workflow_dispatch:
+    inputs:
+      run_once:
+        description: "Run a single full pass of all scrapers and exit"
+        required: false
+        default: "false"
+        type: choice
+        options:
+          - "false"
+          - "true"
+
+concurrency:
+  group: coraline-book-tracker
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  track-coraline:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 179
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+          cache: "pip"
+
+      - name: Install dependencies
+        run: |
+          pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Restore SQLite database & run logs from orphan db-state branch (if exists)
+        run: |
+          mkdir -p data
+          git fetch origin db-state:db-state 2>/dev/null || true
+          git checkout db-state -- data/coraline_tracker.db data/scraper_runs.log 2>/dev/null || true
+
+      - name: Run Coraline Book Tracker
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          PROXY_URLS: ${{ secrets.PROXY_URLS }}
+          RU_PROXY_URLS: ${{ secrets.RU_PROXY_URLS }}
+          CF_WORKER_PROXY_URL: ${{ secrets.CF_WORKER_PROXY_URL }}
+          CF_WORKER_SECRET: ${{ secrets.CF_WORKER_SECRET }}
+          JINA_API_KEY: ${{ secrets.JINA_API_KEY }}
+          ALLEGRO_CLIENT_ID: ${{ secrets.ALLEGRO_CLIENT_ID }}
+          ALLEGRO_CLIENT_SECRET: ${{ secrets.ALLEGRO_CLIENT_SECRET }}
+          ENABLE_AVITO_SCRAPER: ${{ vars.ENABLE_AVITO_SCRAPER || 'true' }}
+          ENABLE_STRICT_WAF_SITES: ${{ vars.ENABLE_STRICT_WAF_SITES || 'false' }}
+        run: |
+          if [ "${{ inputs.run_once }}" = "true" ]; then
+            python -m book_bot.main --once --sync-git-db
+          else
+            python -m book_bot.main --daemon-minutes 177 --base-interval-minutes 5 --sync-git-db
+          fi
+
+      - name: Persist SQLite database & run logs to dedicated `db-state` branch
+        if: always()
+        run: |
+          if [ -f data/coraline_tracker.db ]; then
+            git config user.name "github-actions[bot]"
+            git config user.email "github-actions[bot]@users.noreply.github.com"
+            git checkout --orphan temp-db-state
+            git rm -rf --cached . >/dev/null 2>&1 || true
+            git add -f data/coraline_tracker.db
+            if [ -f data/scraper_runs.log ]; then
+              git add -f data/scraper_runs.log
+            fi
+            git commit -m "Update Coraline book tracker SQLite state and run logs" || true
+            git branch -M temp-db-state db-state
+            git push -f origin db-state
+          fi
