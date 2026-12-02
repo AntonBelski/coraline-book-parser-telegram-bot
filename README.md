@@ -11,9 +11,9 @@ Runs inside a **3-hour GitHub Actions window** (`timeout-minutes: 179`, daemon `
 - **Every 15 min (Medium-velocity boards, swaps & global antiquarians):**
   `baraholka.onliner.by`, `livelib.ru` (`/bookswap`), `sena.lt`, `skelbiu.lt`, `ss.com`, `aukro.cz`, `trhknih.cz`, `bazos.cz`, `willhaben.at`, `ricardo.ch`, `marktplaats.nl`, `tradera.com`, `abebooks.com`, `zvab.com`, `allegro.pl` (when OAuth2 API keys set).
 - **Every 30–60 min (Rate-sensitive / slow-updating stores):**
-  `medimops.de` (30m), `booklooker.de` (45m), `ruslania.com` (60m), `knizkindom.pl` (60m).
-- **Optional WAF-strict RU sites (`ENABLE_STRICT_WAF_SITES=true` with RU proxies):**
-  `alib.ru`, `meshok.net`.
+  `medimops.de` (30m), `ruslania.com` (60m).
+- **Proxy / Residential-IP gated sites (`auto` mode — run locally or when `PROXY_URLS` / `RU_PROXY_URLS` / `CF_WORKER_PROXY_URL` is configured; skipped cleanly on bare GitHub Actions Azure IP):**
+  `avito.ru` (`Коралина` + `Каролина` typo + both ISBNs, `&s=104`), `alib.ru`, `meshok.net`, `booklooker.de`, `sena.lt`, `aukro.cz`, `knizkindom.pl`.
 
 ## 📊 Per-Pass & 3-Hour Session Logging
 

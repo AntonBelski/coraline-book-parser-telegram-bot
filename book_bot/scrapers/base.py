@@ -120,6 +120,7 @@ def build_classified_offer(
     published_at: Optional[str] = None,
     is_book_category: bool = False,
     allow_karolina_typo: bool = False,
+    require_title_match: bool = False,
 ) -> Optional[BookOffer]:
     accepted, match_level, reason = classify_book_listing(
         title=title,
@@ -127,6 +128,7 @@ def build_classified_offer(
         query_used=query_used,
         is_book_category=is_book_category,
         allow_karolina_typo=allow_karolina_typo,
+        require_title_match=require_title_match,
     )
     if not accepted:
         return None

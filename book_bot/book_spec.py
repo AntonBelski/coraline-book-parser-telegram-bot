@@ -127,6 +127,7 @@ def classify_book_listing(
     query_used: str = "",
     is_book_category: bool = False,
     allow_karolina_typo: bool = False,
+    require_title_match: bool = False,
 ) -> tuple[bool, str, str]:
     """
     Evaluate whether a listing is a valid candidate for:
@@ -149,11 +150,16 @@ def classify_book_listing(
         if bad in lower:
             return False, "REJECT", f"stop-word: {bad.strip()}"
 
-    has_koralina = bool(
-        re.search(
-            r"(коралин[аеуы]|коралін[аеуи]|koralin[aey]|coralin[ea])",
-            lower,
-        )
+    # Reject explicit modern reprint catalog cards (e.g. "Год выхода 2022")
+    if re.search(r"год\s+(?:выхода|издания)\s*[:\-]?\s*20(?:1[3-9]|2[0-9])", lower):
+        return False, "REJECT", "newer edition publication year"
+
+    title_has_koralina = bool(
+        re.search(r"(коралин[аеуы]|коралін[аеуи]|koralin[aey]|coralin[ea])", title_lower)
+    )
+    has_koralina = title_has_koralina or (
+        not require_title_match
+        and bool(re.search(r"(коралин[аеуы]|коралін[аеуи]|koralin[aey]|coralin[ea])", lower))
     )
     has_karolina = bool(re.search(r"каролин[аеуы]", lower))
     has_gaiman = bool(

@@ -5,6 +5,7 @@ from dataclasses import dataclass
 from urllib.parse import quote
 from bs4 import BeautifulSoup
 
+from book_bot.config import settings
 from book_bot.models import BookOffer
 from book_bot.scrapers.base import (
     BaseBookScraper,
@@ -96,7 +97,7 @@ class EbayBooksScraper(BaseBookScraper):
         self.default_currency = default_currency
 
     async def fetch_offers(self) -> list[BookOffer]:
-        queries = ("9785170596270", "9785271240010", "Коралина Гейман")
+        queries = ("9785170596270", "Коралина Гейман")
         offers: list[BookOffer] = []
         any_200 = False
 
@@ -220,13 +221,17 @@ class AbeBooksGroupScraper(BaseBookScraper):
 
 
 class BooklookerScraper(BaseBookScraper):
-    """Booklooker.de (polled every 45 min to avoid MyraCloud rapid-request check)."""
+    """Booklooker.de (polled every 45 min; MyraCloud rate-limits datacenter IPs)."""
 
     source_name = "booklooker.de"
     region = "EU"
     interval_minutes = 45
 
     async def fetch_offers(self) -> list[BookOffer]:
+        allowed, skip_reason = settings.should_run_strict_waf()
+        if not allowed:
+            self._mark_skipped(f"{skip_reason} (MyraCloud)")
+            return []
         url = "https://www.booklooker.de/B%C3%BCcher/Angebote/isbn=9785170596270"
         self._record_url(url)
         status, html, _ = await http_client.get_text(url, use_jina_html_on_block=False)
@@ -274,6 +279,8 @@ class GenericBoardConfig:
     default_currency: str
     interval_minutes: int = 15
     is_book_category: bool = False
+    requires_strict_waf: bool = False
+    require_title_match: bool = False
 
 
 class GenericLinkBoardScraper(BaseBookScraper):
@@ -287,6 +294,11 @@ class GenericLinkBoardScraper(BaseBookScraper):
         self.interval_minutes = config.interval_minutes
 
     async def fetch_offers(self) -> list[BookOffer]:
+        if self.cfg.requires_strict_waf:
+            allowed, skip_reason = settings.should_run_strict_waf()
+            if not allowed:
+                self._mark_skipped(f"{skip_reason} (Cloudflare)")
+                return []
         offers: list[BookOffer] = []
         any_200 = False
         pat = re.compile(self.cfg.link_pattern, re.I)
@@ -330,6 +342,7 @@ class GenericLinkBoardScraper(BaseBookScraper):
                     location=self.region,
                     query_used=q,
                     is_book_category=self.cfg.is_book_category,
+                    require_title_match=self.cfg.require_title_match,
                 )
                 if off:
                     offers.append(off)
@@ -352,6 +365,8 @@ EU_GENERIC_BOARD_CONFIGS: tuple[GenericBoardConfig, ...] = (
         default_currency="EUR",
         interval_minutes=15,
         is_book_category=True,
+        requires_strict_waf=True,
+        require_title_match=True,
     ),
     GenericBoardConfig(
         source_name="skelbiu.lt",
@@ -386,6 +401,7 @@ EU_GENERIC_BOARD_CONFIGS: tuple[GenericBoardConfig, ...] = (
         link_pattern=r"-\d{8,}$",
         default_currency="CZK",
         interval_minutes=15,
+        requires_strict_waf=True,
     ),
     GenericBoardConfig(
         source_name="trhknih.cz",
@@ -399,6 +415,7 @@ EU_GENERIC_BOARD_CONFIGS: tuple[GenericBoardConfig, ...] = (
         default_currency="CZK",
         interval_minutes=15,
         is_book_category=True,
+        require_title_match=True,
     ),
     GenericBoardConfig(
         source_name="bazos.cz",
@@ -468,5 +485,6 @@ EU_GENERIC_BOARD_CONFIGS: tuple[GenericBoardConfig, ...] = (
         default_currency="EUR",
         interval_minutes=30,
         is_book_category=True,
+        require_title_match=True,
     ),
 )

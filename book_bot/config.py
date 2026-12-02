@@ -8,11 +8,15 @@ from dotenv import load_dotenv
 load_dotenv()
 
 
-def _parse_bool(val: str, default: bool = False) -> bool:
+def _parse_tri_state(val: str, default: str = "auto") -> str:
     raw = (val or "").strip().lower()
-    if not raw:
-        return default
-    return raw in ("1", "true", "yes", "on")
+    if raw in ("1", "true", "yes", "on"):
+        return "true"
+    if raw in ("0", "false", "no", "off"):
+        return "false"
+    if raw == "auto":
+        return "auto"
+    return default
 
 
 @dataclass
@@ -76,13 +80,33 @@ class Settings:
         default_factory=lambda: os.getenv("EBAY_CLIENT_SECRET", "").strip()
     )
 
-    # Feature flags for sites that may require RU proxies / WAF solving on datacenter IPs
-    enable_avito_scraper: bool = field(
-        default_factory=lambda: _parse_bool(os.getenv("ENABLE_AVITO_SCRAPER", "true"), True)
+    # Feature flags ("auto" = enabled locally or when proxy/relay configured; skipped on bare GitHub Actions IP)
+    enable_avito_scraper: str = field(
+        default_factory=lambda: _parse_tri_state(os.getenv("ENABLE_AVITO_SCRAPER", "auto"), "auto")
     )
-    enable_strict_waf_sites: bool = field(
-        default_factory=lambda: _parse_bool(os.getenv("ENABLE_STRICT_WAF_SITES", "false"), False)
+    enable_strict_waf_sites: str = field(
+        default_factory=lambda: _parse_tri_state(os.getenv("ENABLE_STRICT_WAF_SITES", "auto"), "auto")
     )
+
+    def should_run_avito(self) -> tuple[bool, str]:
+        if self.enable_avito_scraper == "false":
+            return False, "ENABLE_AVITO_SCRAPER=false"
+        if self.enable_avito_scraper == "true":
+            return True, ""
+        if os.getenv("GITHUB_ACTIONS", "").lower() == "true" and not (self.ru_proxy_urls or self.proxy_urls):
+            return False, "GitHub Actions Azure IP without RU_PROXY_URLS (set RU_PROXY_URLS or ENABLE_AVITO_SCRAPER=true)"
+        return True, ""
+
+    def should_run_strict_waf(self) -> tuple[bool, str]:
+        if self.enable_strict_waf_sites == "false":
+            return False, "ENABLE_STRICT_WAF_SITES=false"
+        if self.enable_strict_waf_sites == "true":
+            return True, ""
+        if os.getenv("GITHUB_ACTIONS", "").lower() == "true" and not (
+            self.proxy_urls or self.ru_proxy_urls or self.cf_worker_proxy_url
+        ):
+            return False, "GitHub Actions Azure IP without proxy/CF worker (set PROXY_URLS or ENABLE_STRICT_WAF_SITES=true)"
+        return True, ""
 
 
 settings = Settings()

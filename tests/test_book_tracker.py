@@ -51,6 +51,22 @@ def test_classify_book_listing_rules() -> None:
     ok, _, _ = classify_book_listing("Błogosławiona Karolina Kózka", is_book_category=True)
     assert not ok
 
+    # Require title match for storefronts so unrelated books mentioning 'Коралина' in blurb are rejected
+    ok, _, _ = classify_book_listing(
+        "Та самая старшеклассница",
+        "Сможет ли Коралина их вынести? Год выхода 2026 АСТ",
+        is_book_category=True,
+        require_title_match=True,
+    )
+    assert not ok
+    ok, _, _ = classify_book_listing(
+        "Коралина",
+        "Автор Нил Гейман Год выхода 2022 Издатель АСТ",
+        is_book_category=True,
+        require_title_match=True,
+    )
+    assert not ok
+
 
 def test_cadence_selection(tmp_path) -> None:
     db = Database(tmp_path / "test.db")

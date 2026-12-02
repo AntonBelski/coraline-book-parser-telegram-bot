@@ -28,8 +28,9 @@ class AvitoScraper(BaseBookScraper):
     interval_minutes = 5
 
     async def fetch_offers(self) -> list[BookOffer]:
-        if not settings.enable_avito_scraper:
-            self._mark_skipped("ENABLE_AVITO_SCRAPER=false")
+        allowed, skip_reason = settings.should_run_avito()
+        if not allowed:
+            self._mark_skipped(skip_reason)
             return []
 
         query_specs: tuple[tuple[str, bool], ...] = (
@@ -284,6 +285,7 @@ class RuslaniaScraper(BaseBookScraper):
                     location="Финляндия (доставка по ЕС)",
                     query_used=q,
                     is_book_category=True,
+                    require_title_match=True,
                 )
                 if off:
                     offers.append(off)
@@ -300,6 +302,10 @@ class KnizkinDomScraper(BaseBookScraper):
     interval_minutes = 60
 
     async def fetch_offers(self) -> list[BookOffer]:
+        allowed, skip_reason = settings.should_run_strict_waf()
+        if not allowed:
+            self._mark_skipped(skip_reason)
+            return []
         url = f"https://knizkindom.pl/?s={quote('Коралина')}&post_type=product"
         self._record_url(url)
         status, html, _ = await http_client.get_text(url)
@@ -346,8 +352,9 @@ class AlibRuScraper(BaseBookScraper):
     interval_minutes = 15
 
     async def fetch_offers(self) -> list[BookOffer]:
-        if not settings.enable_strict_waf_sites:
-            self._mark_skipped("ENABLE_STRICT_WAF_SITES=false (DDoS-Guard)")
+        allowed, skip_reason = settings.should_run_strict_waf()
+        if not allowed:
+            self._mark_skipped(f"{skip_reason} (DDoS-Guard)")
             return []
 
         url = f"https://www.alib.ru/find3.php4?tfind={quote('Коралина Гейман')}"
@@ -392,8 +399,9 @@ class MeshokScraper(BaseBookScraper):
     interval_minutes = 15
 
     async def fetch_offers(self) -> list[BookOffer]:
-        if not settings.enable_strict_waf_sites:
-            self._mark_skipped("ENABLE_STRICT_WAF_SITES=false (Cloudflare)")
+        allowed, skip_reason = settings.should_run_strict_waf()
+        if not allowed:
+            self._mark_skipped(f"{skip_reason} (Cloudflare)")
             return []
 
         url = f"https://meshok.net/listing?search={quote('Коралина Гейман')}"
