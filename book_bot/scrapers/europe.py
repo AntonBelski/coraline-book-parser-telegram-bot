@@ -16,6 +16,7 @@ from book_bot.scrapers.base import (
     BaseBookScraper,
     build_classified_offer,
     detect_currency,
+    extract_card_image_url,
     is_waf_challenge_page,
     parse_price_number,
 )
@@ -94,6 +95,7 @@ class KleinanzeigenScraper(BaseBookScraper):
                         currency="EUR",
                         location="Германия",
                         query_used=q,
+                        image_url=extract_card_image_url(card, "https://www.kleinanzeigen.de"),
                         is_book_category=True,
                     )
                     if off:
@@ -131,6 +133,7 @@ class KleinanzeigenScraper(BaseBookScraper):
                     snippet = md_text[max(0, m.start() - 60): min(len(md_text), m.end() + 180)]
                     pm = re.search(r"(\d[\d\s.,]*)\s*€", snippet)
                     price_val = parse_price_number(pm.group(1)) if pm else None
+                    img_m = re.search(r"!\[[^\]]*\]\((https?://[^\s)\"]+)", snippet)
                     off = build_classified_offer(
                         title=title,
                         description=snippet,
@@ -142,6 +145,7 @@ class KleinanzeigenScraper(BaseBookScraper):
                         currency="EUR",
                         location="Германия",
                         query_used=q,
+                        image_url=img_m.group(1) if img_m else None,
                         is_book_category=True,
                     )
                     if off:
@@ -250,6 +254,11 @@ class EbayBooksScraper(BaseBookScraper):
                         str(item.get("shortDescription") or ""),
                         str(item.get("condition") or ""),
                     ]
+                    thumbs = item.get("thumbnailImages") or []
+                    img_url = (
+                        (item.get("image") or {}).get("imageUrl")
+                        or (thumbs[0].get("imageUrl") if thumbs and isinstance(thumbs[0], dict) else None)
+                    )
                     off = build_classified_offer(
                         title=title,
                         description=" ".join(p for p in desc_parts if p),
@@ -263,6 +272,7 @@ class EbayBooksScraper(BaseBookScraper):
                         condition=str(item.get("condition") or "Used / Unknown"),
                         query_used=q,
                         published_at=item.get("itemOriginDate"),
+                        image_url=img_url,
                     )
                     if off:
                         offers.append(off)
@@ -332,6 +342,7 @@ class EbayBooksScraper(BaseBookScraper):
                     currency=detect_currency(p_txt, default=self.default_currency),
                     location=self.region,
                     query_used=q,
+                    image_url=extract_card_image_url(item, f"https://www.{self.domain}"),
                 )
                 if off:
                     offers.append(off)
@@ -359,7 +370,9 @@ class SsComRssScraper(BaseBookScraper):
             pub_date = (item.findtext("pubDate") or "").strip() or None
             if not title or not link:
                 continue
-            desc_clean = " ".join(BeautifulSoup(raw_desc, "lxml").get_text(" ").split())
+            desc_soup = BeautifulSoup(raw_desc, "lxml")
+            desc_clean = " ".join(desc_soup.get_text(" ").split())
+            img_url = extract_card_image_url(desc_soup, "https://www.ss.com")
             m = re.search(r"/([a-z0-9]+)\.html", link, re.I)
             ext_id = m.group(1) if m else f"ss-{idx}-{abs(hash(link)) % 1000000}"
             combined_txt = f"{title} {desc_clean}"
@@ -376,6 +389,7 @@ class SsComRssScraper(BaseBookScraper):
                 location="Латвия (SS.COM)",
                 query_used="RSS books",
                 published_at=pub_date,
+                image_url=img_url,
                 is_book_category=True,
             )
             if off:
@@ -454,6 +468,7 @@ class AbeBooksGroupScraper(BaseBookScraper):
                     currency=detect_currency(p_txt, default=self.default_currency),
                     location=self.region,
                     query_used=q,
+                    image_url=extract_card_image_url(li, f"https://www.{self.domain}"),
                     is_book_category=True,
                 )
                 if off:
@@ -506,6 +521,7 @@ class BooklookerScraper(BaseBookScraper):
                 currency="EUR",
                 location="Германия",
                 query_used="9785170596270",
+                image_url=extract_card_image_url(parent, "https://www.booklooker.de"),
                 is_book_category=True,
             )
             if off:
@@ -590,6 +606,7 @@ class GenericLinkBoardScraper(BaseBookScraper):
                     currency=detect_currency(ctx, default=self.cfg.default_currency),
                     location=self.region,
                     query_used=q,
+                    image_url=extract_card_image_url(parent, self.cfg.base_url),
                     is_book_category=self.cfg.is_book_category,
                     require_title_match=self.cfg.require_title_match,
                 )

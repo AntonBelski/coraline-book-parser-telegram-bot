@@ -3,7 +3,7 @@ from __future__ import annotations
 import re
 import time
 from abc import ABC, abstractmethod
-from typing import Optional
+from typing import Any, Optional
 
 from book_bot.book_spec import score_book_probability
 from book_bot.models import BookOffer, ScraperSiteReport
@@ -102,6 +102,62 @@ def deduplicate_offers(offers: list[BookOffer]) -> list[BookOffer]:
     return list(by_key.values())
 
 
+_IMAGE_SKIP_MARKERS: tuple[str, ...] = (
+    "data:",
+    ".svg",
+    "placeholder",
+    "no-image",
+    "no_image",
+    "noimage",
+    "default-avatar",
+    "avatar",
+    "sprite",
+    "1x1",
+    "spacer",
+    "blank.gif",
+)
+
+
+def normalize_image_url(raw: Optional[str], base_url: str = "") -> Optional[str]:
+    """Normalize relative/protocol-relative listing photo URLs and filter placeholders."""
+    val = (raw or "").strip()
+    if not val:
+        return None
+    low = val.lower()
+    if any(marker in low for marker in _IMAGE_SKIP_MARKERS):
+        return None
+    if val.startswith("//"):
+        val = f"https:{val}"
+    elif val.startswith("/") and base_url:
+        val = f"{base_url.rstrip('/')}{val}"
+    elif not val.startswith(("http://", "https://")) and base_url:
+        val = f"{base_url.rstrip('/')}/{val.lstrip('/')}"
+    if not val.startswith(("http://", "https://")):
+        return None
+    return val
+
+
+def extract_card_image_url(node: Any, base_url: str = "") -> Optional[str]:
+    """Extract the first non-placeholder image URL from a BeautifulSoup card/element."""
+    if node is None:
+        return None
+    for img in node.select("img"):
+        for attr in ("data-src", "data-original", "data-lazy-src", "src", "data-srcset", "srcset"):
+            raw = img.get(attr)
+            if not raw:
+                continue
+            cand = str(raw).split(",")[0].strip().split()[0].strip()
+            norm = normalize_image_url(cand, base_url=base_url)
+            if norm:
+                return norm
+    for src_el in node.select("source[srcset]"):
+        cand = str(src_el.get("srcset") or "").split(",")[0].strip().split()[0].strip()
+        norm = normalize_image_url(cand, base_url=base_url)
+        if norm:
+            return norm
+    return None
+
+
 def build_classified_offer(
     *,
     title: str,
@@ -118,6 +174,7 @@ def build_classified_offer(
     condition: str = "Used / Unknown",
     query_used: str = "",
     published_at: Optional[str] = None,
+    image_url: Optional[str] = None,
     is_book_category: bool = False,
     allow_karolina_typo: bool = False,
     require_title_match: bool = False,
@@ -154,6 +211,7 @@ def build_classified_offer(
         description=" ".join((description or "").split())[:250],
         query_used=query_used,
         published_at=published_at,
+        image_url=normalize_image_url(image_url),
         probability_level=prob.level,
         probability_label_ru=prob.label_ru,
         probability_score=prob.score,

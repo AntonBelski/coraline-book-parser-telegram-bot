@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import html
+import io
 import logging
 from datetime import datetime, timezone
 from pathlib import Path
@@ -9,6 +10,12 @@ from typing import Optional
 
 from aiogram import Bot
 from aiogram.exceptions import TelegramRetryAfter
+from aiogram.types import BufferedInputFile
+
+try:
+    from PIL import Image
+except ImportError:
+    Image = None  # type: ignore[assignment]
 
 from book_bot.db import Database
 from book_bot.models import (
@@ -61,6 +68,93 @@ MATCH_BADGES: dict[str, str] = {
     "CANDIDATE": "🔎 КАНДИДАТ (проверить обложку по фото)",
     "TYPO_CANDIDATE": "🔤 ОПЕЧАТКА «Каролина» (проверить фото)",
 }
+
+
+async def _download_offer_photo_jpeg(offer: BookOffer) -> Optional[bytes]:
+    if not offer.image_url:
+        return None
+    is_ru_waf = offer.source in ("avito.ru", "alib.ru", "meshok.net", "farpost.ru")
+    status, raw, _ = await http_client.get_bytes(
+        offer.image_url,
+        headers={"Referer": offer.url},
+        prefer_ru_proxy=is_ru_waf,
+    )
+    if status != 200 or not raw:
+        return None
+    if Image is not None:
+        try:
+            with Image.open(io.BytesIO(raw)) as img:
+                if img.mode in ("RGBA", "LA") or (img.mode == "P" and "transparency" in img.info):
+                    rgba = img.convert("RGBA")
+                    bg = Image.new("RGBA", rgba.size, (255, 255, 255, 255))
+                    rgb = Image.alpha_composite(bg, rgba).convert("RGB")
+                else:
+                    rgb = img.convert("RGB")
+                rgb.thumbnail((1600, 1600))
+                out = io.BytesIO()
+                rgb.save(out, format="JPEG", quality=88)
+                return out.getvalue()
+        except Exception as exc:
+            logger.debug("Pillow failed decoding image for %s: %s", offer.url, exc)
+            return None
+    if raw.startswith(b"\xff\xd8\xff") or raw.startswith(b"\x89PNG"):
+        return raw
+    return None
+
+
+def build_offer_alert_text(offer: BookOffer, *, max_len: int = 1024) -> str:
+    prob_badge = PROBABILITY_BADGES.get(offer.probability_level, "⚪ НИЗКАЯ")
+    first_line = (
+        f"{prob_badge} — <b>Вероятность: {html.escape(offer.probability_label_ru)} "
+        f"({offer.probability_score}/100)</b>"
+    )
+    safe_url = sanitize_url_for_telegram(offer.url)
+    site_line = f"🌐 <a href=\"{safe_url}\"><b>{html.escape(offer.source)}</b></a> ({html.escape(offer.region)})"
+    badge = MATCH_BADGES.get(offer.match_level, "📖 НАХОДКА")
+    price_drop_note = ""
+    if (
+        offer.previous_price_pln is not None
+        and offer.item_price_pln is not None
+        and offer.item_price_pln < offer.previous_price_pln
+    ):
+        price_drop_note = (
+            f"\n📉 <b>Цена снижена:</b> {offer.previous_price_pln:.2f} → {offer.item_price_pln:.2f} PLN"
+        )
+
+    def _render(snippet_limit: int, include_signals: bool) -> str:
+        signals_lines: list[str] = []
+        if include_signals:
+            if offer.positive_signals:
+                signals_lines.append(f"✅ Совпадения: {html.escape(', '.join(offer.positive_signals[:5]))}")
+            if offer.negative_signals:
+                signals_lines.append(f"⚠️ Риски: {html.escape(', '.join(offer.negative_signals[:4]))}")
+        if offer.detail_snippet and snippet_limit > 0:
+            raw_snip = offer.detail_snippet[:snippet_limit].strip()
+            if len(offer.detail_snippet) > snippet_limit:
+                raw_snip += "…"
+            signals_lines.append(f"📝 Детали: <i>{html.escape(raw_snip)}</i>")
+        elif offer.detail_fetch_failed:
+            signals_lines.append(
+                "⚠️ <i>Страница объявления не загрузилась — показаны базовые данные выдачи.</i>"
+            )
+        extra_block = ("\n" + "\n".join(signals_lines)) if signals_lines else ""
+        return (
+            f"{first_line}\n"
+            f"{site_line}\n\n"
+            f"<b>{badge}</b>\n"
+            f"📚 <b>{html.escape(offer.title)}</b>\n"
+            f"💰 Цена: <b>{html.escape(offer.formatted_price)}</b>{price_drop_note}\n"
+            f"📍 Локация: {html.escape(offer.location or offer.region)}\n"
+            f"🔍 По запросу: <code>{html.escape(offer.query_used or '-')}</code>\n"
+            f"🧩 Оценка: {html.escape(offer.match_reason[:140])}"
+            f"{extra_block}"
+        )
+
+    for s_lim, inc_sig in ((220, True), (110, True), (0, True), (0, False)):
+        candidate = _render(s_lim, inc_sig)
+        if len(candidate) <= max_len:
+            return candidate
+    return _render(0, False)[:max_len]
 
 
 class WorkflowSessionStats:
@@ -383,49 +477,40 @@ class CoralineMonitorService:
     async def _send_offer_alert(self, chat_id: int, offer: BookOffer) -> bool:
         if not self.bot:
             return False
-        prob_badge = PROBABILITY_BADGES.get(offer.probability_level, "⚪ НИЗКАЯ")
-        first_line = (
-            f"{prob_badge} — <b>Вероятность: {html.escape(offer.probability_label_ru)} "
-            f"({offer.probability_score}/100)</b>"
-        )
-        badge = MATCH_BADGES.get(offer.match_level, "📖 НАХОДКА")
-        src_lbl = html.escape(format_source_label(offer.source))
-        safe_url = sanitize_url_for_telegram(offer.url)
-        price_drop_note = ""
-        if (
-            offer.previous_price_pln is not None
-            and offer.item_price_pln is not None
-            and offer.item_price_pln < offer.previous_price_pln
-        ):
-            price_drop_note = (
-                f"\n📉 <b>Цена снижена:</b> {offer.previous_price_pln:.2f} → {offer.item_price_pln:.2f} PLN"
-            )
 
-        signals_lines: list[str] = []
-        if offer.positive_signals:
-            signals_lines.append(f"✅ Совпадения: {html.escape(', '.join(offer.positive_signals[:5]))}")
-        if offer.negative_signals:
-            signals_lines.append(f"⚠️ Риски: {html.escape(', '.join(offer.negative_signals[:4]))}")
-        if offer.detail_snippet:
-            signals_lines.append(f"📝 Детали: <i>{html.escape(offer.detail_snippet[:240])}</i>")
-        elif offer.detail_fetch_failed:
-            signals_lines.append(
-                "⚠️ <i>Страница объявления не загрузилась после повтора — показаны базовые данные выдачи.</i>"
-            )
-        extra_block = ("\n" + "\n".join(signals_lines)) if signals_lines else ""
+        if offer.image_url:
+            caption = build_offer_alert_text(offer, max_len=1024)
+            img_bytes = await _download_offer_photo_jpeg(offer)
+            photo_candidates: list[object] = []
+            if img_bytes:
+                photo_candidates.append(BufferedInputFile(img_bytes, filename="coraline_offer.jpg"))
+            safe_img_url = sanitize_url_for_telegram(offer.image_url)
+            if safe_img_url.startswith(("http://", "https://")):
+                photo_candidates.append(safe_img_url)
 
-        msg = (
-            f"{first_line}\n"
-            f"<b>{badge}</b>\n\n"
-            f"📚 <b>{html.escape(offer.title)}</b>\n"
-            f"🌐 Площадка: <b>{src_lbl}</b> ({html.escape(offer.region)})\n"
-            f"💰 Цена: <b>{html.escape(offer.formatted_price)}</b>{price_drop_note}\n"
-            f"📍 Локация: {html.escape(offer.location or offer.region)}\n"
-            f"🔍 По запросу: <code>{html.escape(offer.query_used or '-')}</code>\n"
-            f"🧩 Оценка: {html.escape(offer.match_reason)}"
-            f"{extra_block}\n"
-            f"🔗 <a href=\"{safe_url}\">Открыть объявление</a>"
-        )
+            for photo_payload in photo_candidates:
+                for attempt in range(2):
+                    try:
+                        await self.bot.send_photo(
+                            chat_id=chat_id,
+                            photo=photo_payload,
+                            caption=caption,
+                            parse_mode="HTML",
+                        )
+                        return True
+                    except TelegramRetryAfter as exc:
+                        await asyncio.sleep(float(exc.retry_after) + 1.0)
+                    except Exception as exc:
+                        logger.warning(
+                            "Failed sending Telegram photo for %s (%s, attempt %d): %s",
+                            offer.source,
+                            offer.external_id,
+                            attempt + 1,
+                            exc,
+                        )
+                        break
+
+        msg = build_offer_alert_text(offer, max_len=4000)
         for attempt in range(3):
             try:
                 await self.bot.send_message(

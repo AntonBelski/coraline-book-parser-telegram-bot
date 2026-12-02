@@ -12,6 +12,7 @@ from book_bot.models import BookOffer
 from book_bot.scrapers.base import (
     BaseBookScraper,
     build_classified_offer,
+    extract_card_image_url,
     is_waf_challenge_page,
     parse_price_number,
 )
@@ -74,6 +75,7 @@ class AllegroLokalnieBooksScraper(BaseBookScraper):
                     currency="PLN",
                     location="Польша",
                     query_used=q,
+                    image_url=extract_card_image_url(card, "https://allegrolokalnie.pl"),
                     is_book_category=False,
                 )
                 if off:
@@ -147,6 +149,8 @@ class AllegroApiBooksScraper(BaseBookScraper):
                     price_info = (it.get("sellingMode") or {}).get("price") or {}
                     price_val = parse_price_number(str(price_info.get("amount") or ""))
                     curr = str(price_info.get("currency") or "PLN")
+                    imgs = it.get("images") or []
+                    img_url = str(imgs[0].get("url") or "") if imgs and isinstance(imgs[0], dict) else None
                     off = build_classified_offer(
                         title=title,
                         description=title,
@@ -158,6 +162,7 @@ class AllegroApiBooksScraper(BaseBookScraper):
                         currency=curr,
                         location="Польша",
                         query_used=q,
+                        image_url=img_url,
                     )
                     if off:
                         offers.append(off)

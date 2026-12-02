@@ -9,6 +9,7 @@ from book_bot.scrapers.base import (
     BaseBookScraper,
     build_classified_offer,
     detect_currency,
+    extract_card_image_url,
     is_waf_challenge_page,
     parse_price_number,
 )
@@ -69,6 +70,16 @@ class KufarScraper(BaseBookScraper):
                 raw_byn = ad.get("price_byn")
                 price_byn = round(float(raw_byn) / 100.0, 2) if raw_byn and float(raw_byn) > 0 else None
 
+                img_url = None
+                imgs = ad.get("images") or []
+                if imgs and isinstance(imgs[0], dict):
+                    ipath = str(imgs[0].get("path") or "").lstrip("/")
+                    if ipath:
+                        if imgs[0].get("yams_storage"):
+                            img_url = f"https://yams.kufar.by/api/v1/kufar-ads/images/{ipath[:2]}/{ipath}.jpg?rule=gallery"
+                        else:
+                            img_url = f"https://rms.kufar.by/v1/gallery/{ipath}"
+
                 off = build_classified_offer(
                     title=title,
                     description=body,
@@ -82,6 +93,7 @@ class KufarScraper(BaseBookScraper):
                     condition=cond,
                     query_used=q,
                     published_at=ad.get("list_time"),
+                    image_url=img_url,
                     is_book_category=is_book_cat,
                 )
                 if off:
@@ -139,6 +151,7 @@ class AyByScraper(BaseBookScraper):
                     currency="BYN",
                     location="Беларусь",
                     query_used=q,
+                    image_url=extract_card_image_url(card, "https://ay.by"),
                     is_book_category=True,
                 )
                 if off:
@@ -188,6 +201,7 @@ class OnlinerBaraholkaScraper(BaseBookScraper):
                 currency=curr,
                 location="Беларусь (Onliner)",
                 query_used="Коралина",
+                image_url=extract_card_image_url(parent, "https://baraholka.onliner.by"),
             )
             if off:
                 offers.append(off)

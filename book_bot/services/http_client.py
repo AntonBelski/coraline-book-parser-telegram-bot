@@ -273,6 +273,52 @@ class AntiBlockHttpClient:
         except Exception:
             return status, None
 
+    async def get_bytes(
+        self,
+        url: str,
+        headers: dict[str, str] | None = None,
+        timeout: float = 15.0,
+        prefer_ru_proxy: bool = False,
+        max_bytes: int = 9_500_000,
+    ) -> tuple[int, bytes, str]:
+        """Download binary media (e.g., listing cover photo) safely for Telegram upload."""
+        req_hdrs = {
+            "User-Agent": BROWSER_PROFILES[0][1],
+            "Accept": "image/avif,image/webp,image/apng,image/*,*/*;q=0.8",
+        }
+        if headers:
+            req_hdrs.update(headers)
+        proxy = self._choose_proxy(prefer_ru=prefer_ru_proxy)
+        self.record_external_call(url)
+
+        if HAS_CURL_CFFI:
+            try:
+                async with CurlAsyncSession(
+                    impersonate=BROWSER_PROFILES[0][0],
+                    proxy=proxy,
+                    timeout=timeout,
+                ) as session:
+                    resp = await session.get(url, headers=req_hdrs, allow_redirects=True)
+                    ctype = str(resp.headers.get("content-type") or "").lower()
+                    content = resp.content or b""
+                    if 0 < len(content) <= max_bytes:
+                        return int(resp.status_code), content, ctype
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.debug("curl_cffi get_bytes failed for %s: %s", url, exc)
+
+        try:
+            async with httpx.AsyncClient(proxy=proxy, timeout=timeout, follow_redirects=True) as client:
+                resp = await client.get(url, headers=req_hdrs)
+                ctype = str(resp.headers.get("content-type") or "").lower()
+                content = resp.content or b""
+                if len(content) <= max_bytes:
+                    return int(resp.status_code), content, ctype
+        except Exception as exc:
+            logger.debug("httpx get_bytes failed for %s: %s", url, exc)
+        return 0, b"", ""
+
     async def _execute_get(
         self,
         url: str,

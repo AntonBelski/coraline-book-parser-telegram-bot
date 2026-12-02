@@ -12,6 +12,7 @@ from book_bot.scrapers.base import (
     BaseBookScraper,
     build_classified_offer,
     detect_currency,
+    extract_card_image_url,
     is_waf_challenge_page,
     parse_price_number,
 )
@@ -183,6 +184,7 @@ class AvitoScraper(BaseBookScraper):
                         currency="RUB",
                         location=loc,
                         query_used=q,
+                        image_url=extract_card_image_url(card, "https://www.avito.ru"),
                         is_book_category=True,
                         allow_karolina_typo=is_karolina_typo,
                     )
@@ -250,6 +252,7 @@ class FarpostScraper(BaseBookScraper):
                     currency="RUB",
                     location="РФ (FarPost)",
                     query_used=q,
+                    image_url=extract_card_image_url(row, "https://www.farpost.ru"),
                     is_book_category=True,
                 )
                 if off:
@@ -306,6 +309,7 @@ class LiveLibBookswapScraper(BaseBookScraper):
                 location="LiveLib Книгообмен",
                 query_used="Коралина",
                 published_at=date_txt,
+                image_url=extract_card_image_url(card, "https://www.livelib.ru"),
                 is_book_category=True,
             )
             if off:
@@ -365,6 +369,7 @@ class RuslaniaScraper(BaseBookScraper):
                     currency="EUR",
                     location="Финляндия (доставка по ЕС)",
                     query_used=q,
+                    image_url=extract_card_image_url(parent, "https://ruslania.com"),
                     is_book_category=True,
                     require_title_match=True,
                 )
@@ -415,6 +420,8 @@ class KnizkinDomScraper(BaseBookScraper):
                 self._strip_html(str(item.get("description") or "")),
             ]
             desc = " ".join(p for p in desc_parts if p)
+            imgs = item.get("images") or []
+            img_url = str(imgs[0].get("src") or "") if imgs and isinstance(imgs[0], dict) else None
             off = build_classified_offer(
                 title=title,
                 description=desc,
@@ -426,6 +433,7 @@ class KnizkinDomScraper(BaseBookScraper):
                 currency=curr,
                 location="Варшава (Польша)",
                 query_used=query,
+                image_url=img_url,
                 is_book_category=True,
                 require_title_match=True,
             )
@@ -458,6 +466,7 @@ class KnizkinDomScraper(BaseBookScraper):
                 currency="PLN",
                 location="Варшава (Польша)",
                 query_used=query,
+                image_url=extract_card_image_url(card, "https://knizkindom.pl"),
                 is_book_category=True,
                 require_title_match=True,
             )
@@ -588,6 +597,7 @@ class MeshokScraper(BaseBookScraper):
                 currency="RUB",
                 location="Россия (Мешок)",
                 query_used="Коралина Гейман",
+                image_url=extract_card_image_url(parent, "https://meshok.net"),
                 is_book_category=True,
             )
             if off:

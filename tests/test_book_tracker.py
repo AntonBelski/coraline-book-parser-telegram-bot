@@ -380,6 +380,7 @@ def test_knizkindom_store_api_and_ss_com_rss_parsers() -> None:
                 "sku": "9785170596270",
                 "short_description": "<p>Нил Гейман. Мягкая обложка</p>",
                 "description": "",
+                "images": [{"src": "https://knizkindom.pl/wp-content/uploads/coraline.jpg"}],
                 "prices": {"price": "6500", "currency_minor_unit": 2, "currency_code": "PLN"},
             },
             {
@@ -396,6 +397,7 @@ def test_knizkindom_store_api_and_ss_com_rss_parsers() -> None:
     assert kd_offers[0].external_id == "101"
     assert kd_offers[0].item_price_original == 65.0
     assert kd_offers[0].probability_level == "VERY_HIGH"
+    assert kd_offers[0].image_url == "https://knizkindom.pl/wp-content/uploads/coraline.jpg"
 
     xml_sample = """<?xml version="1.0" encoding="UTF-8"?>
     <rss version="2.0"><channel>
@@ -403,7 +405,7 @@ def test_knizkindom_store_api_and_ss_com_rss_parsers() -> None:
         <title><![CDATA[Pārdod grāmatu: Нил Гейман - Коралина (2009, Астрель)]]></title>
         <link>https://www.ss.com/msg/ru/entertainment/books/ab12cd.html</link>
         <pubDate>Wed, 02 Dec 2026 08:56:55 +0300</pubDate>
-        <description><![CDATA[Мягкая обложка, 8 EUR]]></description>
+        <description><![CDATA[<img src="https://i.ss.com/gallery/8/15/book.jpg"> Мягкая обложка, 8 EUR]]></description>
       </item>
       <item>
         <title><![CDATA[Журнал За рулём 1988]]></title>
@@ -415,6 +417,7 @@ def test_knizkindom_store_api_and_ss_com_rss_parsers() -> None:
     assert len(ss_offers) == 1
     assert ss_offers[0].external_id == "ab12cd"
     assert ss_offers[0].probability_level == "VERY_HIGH"
+    assert ss_offers[0].image_url == "https://i.ss.com/gallery/8/15/book.jpg"
 
 
 @pytest.mark.asyncio
@@ -451,6 +454,7 @@ async def test_ebay_browse_api_parser(monkeypatch: pytest.MonkeyPatch) -> None:
                             "itemLocation": {"city": "Berlin", "country": "DE"},
                             "condition": "Used",
                             "shortDescription": "Russian softcover 2009",
+                            "image": {"imageUrl": "https://i.ebayimg.com/images/g/test/s-l500.jpg"},
                         }
                     ]
                 },
@@ -461,6 +465,7 @@ async def test_ebay_browse_api_parser(monkeypatch: pytest.MonkeyPatch) -> None:
     assert len(offers) == 3  # 1 match per each of 3 queries
     assert offers[0].external_id == "395001122334"
     assert offers[0].probability_level == "VERY_HIGH"
+    assert offers[0].image_url == "https://i.ebayimg.com/images/g/test/s-l500.jpg"
 
 
 def test_sticky_proxy_per_pass(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -532,3 +537,104 @@ async def test_digital_books_rejected_and_avito_partial_failure(monkeypatch: pyt
     assert len(rep.offers) == 1
     assert rep.offers[0].external_id == "999000111"
     assert "?" not in rep.offers[0].url
+
+
+def test_image_extractors_and_alert_layout() -> None:
+    from bs4 import BeautifulSoup
+    from book_bot.scrapers.base import extract_card_image_url, normalize_image_url
+    from book_bot.services.monitor import build_offer_alert_text
+
+    assert normalize_image_url("data:image/gif;base64,R0lGOD") is None
+    assert normalize_image_url("/img/no-image.png", "https://example.org") is None
+    assert normalize_image_url("//cdn.example.org/book.webp") == "https://cdn.example.org/book.webp"
+
+    soup = BeautifulSoup(
+        '<div><img src="data:image/png;base64,AAA"/><img data-src="/photos/123.jpg 1x, /photos/123_2x.jpg 2x"/></div>',
+        "lxml",
+    )
+    assert extract_card_image_url(soup, "https://site.example") == "https://site.example/photos/123.jpg"
+
+    detail_html = '<html><head><meta property="og:image" content="https://cdn.vinted.net/f800/pic.webp"/></head></html>'
+    assert detail_fetcher._extract_html_image_url(detail_html, "https://www.vinted.pl/items/1") == "https://cdn.vinted.net/f800/pic.webp"
+
+    offer = BookOffer(
+        title="Коралина в Стране Кошмаров",
+        source="avito.ru",
+        region="RU",
+        url="https://www.avito.ru/moskva/knigi/koralina_123",
+        external_id="123",
+        match_level="EXACT_ISBN",
+        match_reason="Exact ISBN 9785170596270",
+        probability_level="VERY_HIGH",
+        probability_label_ru="ОЧЕНЬ ВЫСОКАЯ",
+        probability_score=100,
+        positive_signals=["ISBN 9785170596270", "год 2009/2010"],
+        detail_snippet="Длинное описание " * 120,
+        image_url="https://cdn.example.org/book.webp",
+    )
+    caption = build_offer_alert_text(offer, max_len=1024)
+    lines = caption.splitlines()
+    assert lines[0].startswith("🔴 ОЧЕНЬ ВЫСОКАЯ — <b>Вероятность: ОЧЕНЬ ВЫСОКАЯ (100/100)</b>")
+    assert lines[1] == '🌐 <a href="https://www.avito.ru/moskva/knigi/koralina_123"><b>avito.ru</b></a> (RU)'
+    assert len(caption) <= 1024
+
+
+@pytest.mark.asyncio
+async def test_send_offer_alert_uses_photo_and_falls_back(tmp_path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import io
+    from PIL import Image
+    from aiogram.types import BufferedInputFile
+
+    buf = io.BytesIO()
+    Image.new("RGB", (60, 80), color=(20, 40, 120)).save(buf, format="WEBP")
+    webp_bytes = buf.getvalue()
+
+    calls: list[tuple[str, dict]] = []
+
+    class _FakeBot:
+        async def send_photo(self, **kwargs):
+            calls.append(("send_photo", kwargs))
+
+        async def send_message(self, **kwargs):
+            calls.append(("send_message", kwargs))
+
+    async def fake_get_bytes(*args, **kwargs):
+        return 200, webp_bytes, "image/webp"
+
+    monkeypatch.setattr("book_bot.services.monitor.http_client.get_bytes", fake_get_bytes)
+
+    db = Database(tmp_path / "alert_photo.db")
+    svc = CoralineMonitorService(db=db, bot=_FakeBot())  # type: ignore[arg-type]
+
+    offer = BookOffer(
+        title="Коралина 2009 Астрель",
+        source="vinted.pl",
+        region="PL",
+        url="https://www.vinted.pl/items/123",
+        external_id="123",
+        match_level="EDITION_HINT",
+        match_reason="год 2009/2010",
+        image_url="https://images1.vinted.net/test.webp",
+    )
+    ok = await svc._send_offer_alert(12345, offer)
+    assert ok is True
+    assert len(calls) == 1
+    assert calls[0][0] == "send_photo"
+    assert isinstance(calls[0][1]["photo"], BufferedInputFile)
+    assert calls[0][1]["photo"].data[:3] == b"\xff\xd8\xff"  # converted from WebP to JPEG
+    assert 'href="https://www.vinted.pl/items/123"' in calls[0][1]["caption"]
+
+    # Fallback to send_message when offer has no image
+    calls.clear()
+    offer_no_img = BookOffer(
+        title="Коралина 2009 Астрель",
+        source="ay.by",
+        region="BY",
+        url="https://ay.by/lot/1.html",
+        external_id="1",
+        match_level="CANDIDATE",
+        match_reason="test",
+    )
+    ok2 = await svc._send_offer_alert(12345, offer_no_img)
+    assert ok2 is True
+    assert len(calls) == 1 and calls[0][0] == "send_message"

@@ -10,6 +10,7 @@ from book_bot.scrapers.base import (
     BaseBookScraper,
     build_classified_offer,
     detect_currency,
+    extract_card_image_url,
     parse_price_number,
 )
 from book_bot.services.http_client import http_client
@@ -76,7 +77,12 @@ class VintedBooksScraper(BaseBookScraper):
                         meta = " ".join(a_tag.get_text(" ").split())
                     if not href or not meta:
                         continue
-                    off = self._parse_vinted_item(href, meta, q, seen_ids)
+                    parent_card = (
+                        a_tag.find_parent("div", class_=re.compile(r"box|item|grid|feed", re.I))
+                        or a_tag.parent
+                    )
+                    img_url = extract_card_image_url(parent_card, base_url=f"https://www.{self.domain}")
+                    off = self._parse_vinted_item(href, meta, q, seen_ids, image_url=img_url)
                     if off:
                         offers.append(off)
             else:
@@ -114,6 +120,7 @@ class VintedBooksScraper(BaseBookScraper):
         meta_text: str,
         query_used: str,
         seen_ids: set[str],
+        image_url: str | None = None,
     ) -> BookOffer | None:
         clean_url = href.split("?")[0]
         if not clean_url.startswith("http"):
@@ -155,5 +162,6 @@ class VintedBooksScraper(BaseBookScraper):
             currency=curr,
             location=self.region,
             query_used=query_used,
+            image_url=image_url,
             is_book_category=True,
         )

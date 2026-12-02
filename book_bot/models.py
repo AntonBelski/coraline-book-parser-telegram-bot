@@ -91,6 +91,7 @@ class BookOffer:
     description: str = ""
     query_used: str = ""
     published_at: Optional[str] = None
+    image_url: Optional[str] = None
     observed_at: datetime = field(default_factory=lambda: datetime.now(timezone.utc))
     probability_level: str = "MEDIUM"  # VERY_HIGH | HIGH | MEDIUM | LOW
     probability_label_ru: str = "СРЕДНЯЯ"  # ОЧЕНЬ ВЫСОКАЯ | ВЫСОКАЯ | СРЕДНЯЯ | НИЗКАЯ

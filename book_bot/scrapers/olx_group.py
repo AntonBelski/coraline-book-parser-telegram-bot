@@ -77,6 +77,16 @@ class OlxBooksScraper(BaseBookScraper):
                 region_name = (loc_obj.get("region") or {}).get("name")
                 loc_str = ", ".join(x for x in (city, region_name) if x)
 
+                img_url = None
+                photos = item.get("photos") or []
+                if photos and isinstance(photos[0], dict):
+                    ph = photos[0]
+                    raw_link = str(ph.get("link") or "").strip()
+                    if raw_link:
+                        w = str(ph.get("width") or 800)
+                        h = str(ph.get("height") or 800)
+                        img_url = raw_link.replace("{width}", w).replace("{height}", h)
+
                 off = build_classified_offer(
                     title=title,
                     description=desc,
@@ -90,6 +100,7 @@ class OlxBooksScraper(BaseBookScraper):
                     condition=cond,
                     query_used=q,
                     published_at=item.get("created_time"),
+                    image_url=img_url,
                     is_book_category=bool(self.category_id),
                 )
                 if off:
