@@ -301,6 +301,7 @@ class CoralineMonitorService:
         reports = list(await asyncio.gather(*(sc.scrape_with_report() for sc in due)))
 
         seen_keys = await self.db.get_seen_keys()
+        rejected_keys = await self.db.get_rejected_keys()
         detail_sem = asyncio.Semaphore(4)
 
         async def _enrich_bounded(off: BookOffer) -> tuple[BookOffer, bool]:
@@ -315,7 +316,10 @@ class CoralineMonitorService:
             cached_list: list[BookOffer] = []
             fresh_list: list[BookOffer] = []
             for off in rep.offers:
-                if (off.source, off.external_id) in seen_keys:
+                key = (off.source, off.external_id)
+                if key in rejected_keys:
+                    continue
+                if key in seen_keys:
                     cached_list.append(off)
                 else:
                     fresh_list.append(off)
@@ -327,6 +331,7 @@ class CoralineMonitorService:
                 new_tasks.append((rep, cached_list, asyncio.create_task(_run_batch(fresh_list))))
             else:
                 rep.new_offers_count = 0
+                rep.offers = cached_list
 
         for rep, cached_list, task in new_tasks:
             results = await task

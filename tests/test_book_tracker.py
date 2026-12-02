@@ -254,3 +254,88 @@ async def test_detail_fetcher_fallback_on_failure(monkeypatch: pytest.MonkeyPatc
     assert accepted is True
     assert enriched.detail_fetch_failed is True
     assert enriched.detail_enriched is False
+
+
+@pytest.mark.asyncio
+async def test_two_pass_rejected_and_cached_preservation(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db = Database(tmp_path / "two_pass.db")
+    await db.init()
+    await db.ensure_subscriber(777)
+
+    svc = CoralineMonitorService(db=db, bot=None)
+    valid_book = BookOffer(
+        title="Коралина Нил Гейман 2009 Астрель",
+        source="kufar.by",
+        region="BY",
+        url="https://kufar.by/item/100",
+        external_id="100",
+        match_level="EDITION_HINT",
+        match_reason="base",
+    )
+    toy_item = BookOffer(
+        title="Коралина в стране кошмаров",
+        source="kufar.by",
+        region="BY",
+        url="https://kufar.by/item/200",
+        external_id="200",
+        match_level="CANDIDATE",
+        match_reason="base",
+    )
+
+    class _StubScraper:
+        source_name = "kufar.by"
+        region = "BY"
+        interval_minutes = 5
+
+        async def scrape_with_report(self) -> ScraperSiteReport:
+            return ScraperSiteReport(
+                source="kufar.by",
+                region="BY",
+                interval_minutes=5,
+                urls_scraped=["https://example.org/search?sort=newest"],
+                success=True,
+                offers=[valid_book, toy_item],
+            )
+
+    svc.scrapers = [_StubScraper()]
+
+    enriched_calls: list[str] = []
+
+    async def fake_enrich(off: BookOffer) -> tuple[BookOffer, bool]:
+        enriched_calls.append(off.external_id)
+        if off.external_id == "200":
+            off.match_level = "REJECT"
+            off.match_reason = "stop-word: тип: игрушки"
+            return off, False
+        off.probability_level = "HIGH"
+        off.probability_label_ru = "ВЫСОКАЯ"
+        off.probability_score = 65
+        return off, True
+
+    monkeypatch.setattr("book_bot.services.monitor.enrich_offer_with_detail", fake_enrich)
+
+    # Pass #1: both fetched, toy rejected & cached, valid book kept
+    offers1, reports1, _ = await svc.run_scan_pass(tick_index=0, force_all=True)
+    assert enriched_calls == ["100", "200"]
+    assert [o.external_id for o in offers1] == ["100"]
+    assert reports1[0].new_offers_count == 1
+    assert reports1[0].cached_offers_count == 0
+    assert ("kufar.by", "200") in await db.get_rejected_keys()
+    await db.mark_offer_notified(777, valid_book)
+
+    # Even if upsert_offer is called for a rejected item, REJECTED must be preserved
+    await db.upsert_offer(toy_item)
+    assert ("kufar.by", "200") in await db.get_rejected_keys()
+    assert await db.should_notify_offer(777, toy_item) is False
+
+    # Pass #2: neither valid_book nor toy re-triggers detail_fetcher; toy stays excluded
+    enriched_calls.clear()
+    offers2, reports2, _ = await svc.run_scan_pass(tick_index=1, force_all=False)
+    assert enriched_calls == []
+    assert [o.external_id for o in offers2] == ["100"]
+    assert reports2[0].cached_offers_count == 1
+    assert reports2[0].new_offers_count == 0
+    assert await db.should_notify_offer(777, valid_book) is False
+    assert await db.should_notify_offer(777, toy_item) is False

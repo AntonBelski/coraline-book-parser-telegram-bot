@@ -122,6 +122,15 @@ class Database:
                 rows = await cur.fetchall()
                 return {(str(r[0]), str(r[1])) for r in rows}
 
+    async def get_rejected_keys(self) -> set[tuple[str, str]]:
+        """Return `(source, external_id)` pairs permanently rejected after detail inspection."""
+        async with aiosqlite.connect(self.db_path) as db:
+            async with db.execute(
+                "SELECT source, external_id FROM seen_offers WHERE match_level = 'REJECTED';"
+            ) as cur:
+                rows = await cur.fetchall()
+                return {(str(r[0]), str(r[1])) for r in rows}
+
     async def mark_rejected_seen(self, offer: BookOffer, reject_reason: str) -> None:
         """Cache a detail-rejected listing ID so it is never fetched or alerted again."""
         now_iso = datetime.now(timezone.utc).isoformat()
@@ -178,7 +187,7 @@ class Database:
                 ON CONFLICT(source, external_id) DO UPDATE SET
                     title=excluded.title,
                     url=excluded.url,
-                    match_level=excluded.match_level,
+                    match_level=CASE WHEN seen_offers.match_level = 'REJECTED' THEN 'REJECTED' ELSE excluded.match_level END,
                     item_price_original=excluded.item_price_original,
                     currency_original=excluded.currency_original,
                     item_price_pln=excluded.item_price_pln,

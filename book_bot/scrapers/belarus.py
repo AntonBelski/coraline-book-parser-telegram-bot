@@ -105,7 +105,7 @@ class AyByScraper(BaseBookScraper):
         any_200 = False
 
         for q in queries:
-            url = f"https://ay.by/sch/?kwd={quote(q)}"
+            url = f"https://ay.by/sch/?kwd={quote(q)}&sort=create_date&order=desc"
             self._record_url(url)
             status, html, _ = await http_client.get_text(url)
             if status != 200 or not html or is_waf_challenge_page(html):
