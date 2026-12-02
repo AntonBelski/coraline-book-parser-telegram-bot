@@ -80,12 +80,12 @@ class Settings:
         default_factory=lambda: os.getenv("EBAY_CLIENT_SECRET", "").strip()
     )
 
-    # Feature flags ("auto" = enabled locally or when proxy/relay configured; skipped on bare GitHub Actions IP)
+    # Feature flags ("true" = always attempt every site; SKIP is treated as FAILURE)
     enable_avito_scraper: str = field(
-        default_factory=lambda: _parse_tri_state(os.getenv("ENABLE_AVITO_SCRAPER", "auto"), "auto")
+        default_factory=lambda: _parse_tri_state(os.getenv("ENABLE_AVITO_SCRAPER", "true"), "true")
     )
     enable_strict_waf_sites: str = field(
-        default_factory=lambda: _parse_tri_state(os.getenv("ENABLE_STRICT_WAF_SITES", "auto"), "auto")
+        default_factory=lambda: _parse_tri_state(os.getenv("ENABLE_STRICT_WAF_SITES", "true"), "true")
     )
 
     def should_run_avito(self) -> tuple[bool, str]:

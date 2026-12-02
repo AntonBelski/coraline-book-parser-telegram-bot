@@ -79,13 +79,12 @@ def test_cadence_selection(tmp_path) -> None:
     tick9 = {s.source_name for s in svc.select_due_scrapers(tick_index=9, base_interval_minutes=5)}
     tick12 = {s.source_name for s in svc.select_due_scrapers(tick_index=12, base_interval_minutes=5)}
 
-    assert {"kufar.by", "olx.pl", "vinted.pl", "abebooks.com", "ruslania.com", "willhaben.at"}.issubset(tick1)
+    assert {"kufar.by", "olx.pl", "vinted.pl", "abebooks.com", "ruslania.com", "willhaben.at", "knizkindom.pl", "ss.com"}.issubset(tick1)
     assert "sena.lt" not in tick1
     assert "sena.lt" in tick3
     assert "booklooker.de" not in tick3
     assert "booklooker.de" in tick9
-    assert "knizkindom.pl" not in tick9
-    assert "knizkindom.pl" in tick12
+    assert "medimops.de" in tick12
     assert len(tick0) == len(svc.scrapers)
 
 
@@ -146,10 +145,11 @@ def test_workflow_session_stats_summary() -> None:
     txt = stats.format_text_summary()
     md = stats.format_markdown_summary()
     assert "1/2 passed (50.0%)" in txt
-    assert "3/4 attempts succeeded (75.0%)" in txt
+    assert "3/5 attempts succeeded (60.0%)" in txt
     assert "kufar.by" in txt and "2/2" in txt
     assert "ay.by" in txt and "1/2" in txt
-    assert "alib.ru" not in txt  # skipped sites excluded from attempt count
+    assert "alib.ru" in txt  # SKIP counts as FAILURE
+    assert "SITES WITH ERRORS     : 2" in txt
     assert "| `kufar.by` |" in md
 
 
@@ -339,3 +339,138 @@ async def test_two_pass_rejected_and_cached_preservation(
     assert reports2[0].new_offers_count == 0
     assert await db.should_notify_offer(777, valid_book) is False
     assert await db.should_notify_offer(777, toy_item) is False
+
+
+@pytest.mark.asyncio
+async def test_skip_counts_as_failure_in_pass_logs(tmp_path) -> None:
+    db = Database(tmp_path / "skip_fail.db")
+    await db.init()
+    svc = CoralineMonitorService(db=db, bot=None)
+    summary = await svc._finalize_pass_logs(
+        started_at="2026-12-02 00:00:00 UTC",
+        finished_at="2026-12-02 00:00:05 UTC",
+        tick_index=0,
+        reports=[
+            ScraperSiteReport("kufar.by", "BY", 5, ["https://api.kufar.by"], True, []),
+            ScraperSiteReport("avito.ru", "RU", 5, [], True, [], skipped=True, skip_reason="no RU_PROXY_URLS"),
+        ],
+        total_offers=0,
+        new_alerts=0,
+    )
+    assert svc.last_run_failed_sites_count == 1
+    assert "FAILED (1/2 sites failed)" in summary
+    assert "[FAILED/SKIP]" in summary
+    assert "skipped_as_fail=1" in summary
+    assert "avito.ru [SKIPPED: no RU_PROXY_URLS]" in summary
+
+
+def test_knizkindom_store_api_and_ss_com_rss_parsers() -> None:
+    from book_bot.scrapers.russia import KnizkinDomScraper
+    from book_bot.scrapers.europe import SsComRssScraper
+
+    kd = KnizkinDomScraper()
+    kd_offers = kd._parse_store_api_items(
+        [
+            {
+                "id": 101,
+                "name": "Коралина (Астрель 2009)",
+                "permalink": "https://knizkindom.pl/product/koralina-2009/",
+                "is_in_stock": True,
+                "sku": "9785170596270",
+                "short_description": "<p>Нил Гейман. Мягкая обложка</p>",
+                "description": "",
+                "prices": {"price": "6500", "currency_minor_unit": 2, "currency_code": "PLN"},
+            },
+            {
+                "id": 102,
+                "name": "Коралина (нет)",
+                "permalink": "https://knizkindom.pl/product/out/",
+                "is_in_stock": False,
+                "prices": {"price": "5000", "currency_minor_unit": 2, "currency_code": "PLN"},
+            },
+        ],
+        "Коралина",
+    )
+    assert len(kd_offers) == 1
+    assert kd_offers[0].external_id == "101"
+    assert kd_offers[0].item_price_original == 65.0
+    assert kd_offers[0].probability_level == "VERY_HIGH"
+
+    xml_sample = """<?xml version="1.0" encoding="UTF-8"?>
+    <rss version="2.0"><channel>
+      <item>
+        <title><![CDATA[Pārdod grāmatu: Нил Гейман - Коралина (2009, Астрель)]]></title>
+        <link>https://www.ss.com/msg/ru/entertainment/books/ab12cd.html</link>
+        <pubDate>Wed, 02 Dec 2026 08:56:55 +0300</pubDate>
+        <description><![CDATA[Мягкая обложка, 8 EUR]]></description>
+      </item>
+      <item>
+        <title><![CDATA[Журнал За рулём 1988]]></title>
+        <link>https://www.ss.com/msg/ru/entertainment/books/zz99xx.html</link>
+        <description><![CDATA[5 EUR]]></description>
+      </item>
+    </channel></rss>"""
+    ss_offers = SsComRssScraper._parse_rss_xml(xml_sample)
+    assert len(ss_offers) == 1
+    assert ss_offers[0].external_id == "ab12cd"
+    assert ss_offers[0].probability_level == "VERY_HIGH"
+
+
+@pytest.mark.asyncio
+async def test_ebay_browse_api_parser(monkeypatch: pytest.MonkeyPatch) -> None:
+    from book_bot.scrapers.europe import EbayBooksScraper
+
+    sc = EbayBooksScraper(domain="ebay.de", region="EU (DE)", default_currency="EUR")
+
+    class _FakeResp:
+        def __init__(self, status_code: int, payload: dict) -> None:
+            self.status_code = status_code
+            self._payload = payload
+
+        def json(self) -> dict:
+            return self._payload
+
+    class _FakeClient:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def get(self, url, headers=None):
+            return _FakeResp(
+                200,
+                {
+                    "itemSummaries": [
+                        {
+                            "itemId": "v1|395001122334|0",
+                            "title": "Neil Gaiman Коралина 978-5-17-059627-0",
+                            "itemWebUrl": "https://www.ebay.de/itm/395001122334?hash=abc",
+                            "price": {"value": "19.99", "currency": "EUR"},
+                            "itemLocation": {"city": "Berlin", "country": "DE"},
+                            "condition": "Used",
+                            "shortDescription": "Russian softcover 2009",
+                        }
+                    ]
+                },
+            )
+
+    monkeypatch.setattr("book_bot.scrapers.europe.httpx.AsyncClient", lambda **kw: _FakeClient())
+    offers = await sc._fetch_via_browse_api("fake-token")
+    assert len(offers) == 3  # 1 match per each of 3 queries
+    assert offers[0].external_id == "395001122334"
+    assert offers[0].probability_level == "VERY_HIGH"
+
+
+def test_sticky_proxy_per_pass(monkeypatch: pytest.MonkeyPatch) -> None:
+    from book_bot.config import settings
+    from book_bot.services.http_client import AntiBlockHttpClient
+
+    client = AntiBlockHttpClient()
+    monkeypatch.setattr(settings, "ru_proxy_urls", ["http://p1:8000", "http://p2:8000", "http://p3:8000"])
+    first = client._choose_proxy(prefer_ru=True)
+    assert first in settings.ru_proxy_urls
+    for _ in range(10):
+        assert client._choose_proxy(prefer_ru=True) == first
+    client.clear_cache()
+    assert client._sticky_ru_proxy is None

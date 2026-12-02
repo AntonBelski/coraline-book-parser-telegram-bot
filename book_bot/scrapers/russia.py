@@ -43,25 +43,30 @@ class AvitoScraper(BaseBookScraper):
         any_200 = False
         last_err = "unknown"
 
+        ru_headers = {"Accept-Language": "ru-RU,ru;q=0.9"}
         for q, is_karolina_typo in query_specs:
             url = f"https://www.avito.ru/all/knigi_i_zhurnaly?q={quote(q)}&s=104"
             self._record_url(url)
             status, html, _ = await http_client.get_text(
                 url,
+                headers=ru_headers,
                 prefer_ru_proxy=True,
+                use_cf_worker_on_block=False,
                 use_jina_html_on_block=False,
                 prefer_profile_order=(0, 1),
-                timeout=22.0,
+                timeout=25.0,
             )
             if status in (429, 439):
                 await asyncio.sleep(3.0)
                 status, html, _ = await http_client.get_text(
                     url,
+                    headers=ru_headers,
                     prefer_ru_proxy=True,
+                    use_cf_worker_on_block=False,
                     use_jina_html_on_block=False,
                     prefer_profile_order=(1, 0),
                     use_cache=False,
-                    timeout=22.0,
+                    timeout=25.0,
                 )
             if status != 200 or not html or is_waf_challenge_page(html):
                 last_err = f"HTTP {status} / IP-WAF on {url}"
@@ -114,6 +119,8 @@ class AvitoScraper(BaseBookScraper):
                     offers.append(off)
 
         if not any_200:
+            if not settings.ru_proxy_urls:
+                last_err += " [add RU_PROXY_URLS secret with RU residential proxy]"
             self._record_failure(last_err)
         else:
             self.last_error = None
@@ -295,24 +302,64 @@ class RuslaniaScraper(BaseBookScraper):
 
 
 class KnizkinDomScraper(BaseBookScraper):
-    """KniżkinDom (Warsaw) Russian-language bookstore."""
+    """KniżkinDom (Warsaw) Russian-language bookstore via WooCommerce Store JSON API + HTML fallback."""
 
     source_name = "knizkindom.pl"
     region = "PL"
-    interval_minutes = 60
+    interval_minutes = 5
 
-    async def fetch_offers(self) -> list[BookOffer]:
-        allowed, skip_reason = settings.should_run_strict_waf()
-        if not allowed:
-            self._mark_skipped(skip_reason)
-            return []
-        url = f"https://knizkindom.pl/?s={quote('Коралина')}&post_type=product"
-        self._record_url(url)
-        status, html, _ = await http_client.get_text(url)
-        if status != 200 or not html or is_waf_challenge_page(html):
-            self._record_failure(f"HTTP {status} on {url}")
-            return []
+    @staticmethod
+    def _strip_html(raw: str) -> str:
+        if not raw:
+            return ""
+        return " ".join(BeautifulSoup(raw, "lxml").get_text(" ").split())
 
+    def _parse_store_api_items(self, payload: list, query: str) -> list[BookOffer]:
+        offers: list[BookOffer] = []
+        for idx, item in enumerate(payload):
+            if not isinstance(item, dict):
+                continue
+            if item.get("is_in_stock") is False:
+                continue
+            title = self._strip_html(str(item.get("name") or ""))
+            permalink = str(item.get("permalink") or "").strip()
+            ext_id = str(item.get("id") or f"kd-{idx}")
+            if not title or not permalink:
+                continue
+
+            prices = item.get("prices") or {}
+            raw_p = prices.get("price")
+            minor_unit = int(prices.get("currency_minor_unit") or 2)
+            curr = str(prices.get("currency_code") or "PLN").upper()
+            price_val = None
+            if raw_p is not None and str(raw_p).isdigit():
+                price_val = round(float(raw_p) / (10 ** minor_unit), 2)
+
+            desc_parts = [
+                str(item.get("sku") or ""),
+                self._strip_html(str(item.get("short_description") or "")),
+                self._strip_html(str(item.get("description") or "")),
+            ]
+            desc = " ".join(p for p in desc_parts if p)
+            off = build_classified_offer(
+                title=title,
+                description=desc,
+                source=self.source_name,
+                region=self.region,
+                url=permalink,
+                external_id=ext_id,
+                price_amount=price_val,
+                currency=curr,
+                location="Варшава (Польша)",
+                query_used=query,
+                is_book_category=True,
+                require_title_match=True,
+            )
+            if off:
+                offers.append(off)
+        return offers
+
+    def _parse_html_cards(self, html: str, query: str) -> list[BookOffer]:
         soup = BeautifulSoup(html, "lxml")
         offers: list[BookOffer] = []
         for idx, card in enumerate(soup.select("li.product, article.product, .product-small")):
@@ -336,11 +383,42 @@ class KnizkinDomScraper(BaseBookScraper):
                 raw_price_text=ctx,
                 currency="PLN",
                 location="Варшава (Польша)",
-                query_used="Коралина",
+                query_used=query,
                 is_book_category=True,
+                require_title_match=True,
             )
             if off:
                 offers.append(off)
+        return offers
+
+    async def fetch_offers(self) -> list[BookOffer]:
+        queries = ("Коралина", "9785170596270")
+        offers: list[BookOffer] = []
+        any_ok = False
+
+        for q in queries:
+            api_url = (
+                "https://knizkindom.pl/wp-json/wc/store/v1/products"
+                f"?search={quote(q)}&per_page=30&orderby=date&order=desc"
+            )
+            self._record_url(api_url)
+            status, payload = await http_client.get_json(api_url)
+            if status == 200 and isinstance(payload, list):
+                any_ok = True
+                offers.extend(self._parse_store_api_items(payload, q))
+                continue
+
+            html_url = f"https://knizkindom.pl/?s={quote(q)}&post_type=product"
+            self._record_url(html_url)
+            h_status, html, _ = await http_client.get_text(html_url)
+            if h_status == 200 and html and not is_waf_challenge_page(html):
+                any_ok = True
+                offers.extend(self._parse_html_cards(html, q))
+            else:
+                self._record_failure(f"Store API HTTP {status} / HTML HTTP {h_status} on {html_url}")
+
+        if any_ok:
+            self.last_error = None
         return offers
 
 
@@ -361,7 +439,8 @@ class AlibRuScraper(BaseBookScraper):
         self._record_url(url)
         status, html, _ = await http_client.get_text(url, prefer_ru_proxy=True)
         if status != 200 or not html or is_waf_challenge_page(html):
-            self._record_failure(f"HTTP {status} / DDoS-Guard on {url}")
+            hint = "" if settings.ru_proxy_urls else " [add RU_PROXY_URLS secret]"
+            self._record_failure(f"HTTP {status} / DDoS-Guard on {url}{hint}")
             return []
 
         soup = BeautifulSoup(html, "lxml")
@@ -408,7 +487,8 @@ class MeshokScraper(BaseBookScraper):
         self._record_url(url)
         status, html, _ = await http_client.get_text(url, prefer_ru_proxy=True)
         if status != 200 or not html or len(html) < 12000 or is_waf_challenge_page(html):
-            self._record_failure(f"HTTP {status} / Cloudflare on {url}")
+            hint = "" if settings.ru_proxy_urls else " [add RU_PROXY_URLS secret]"
+            self._record_failure(f"HTTP {status} / Cloudflare on {url}{hint}")
             return []
 
         soup = BeautifulSoup(html, "lxml")

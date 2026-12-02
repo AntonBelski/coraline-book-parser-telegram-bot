@@ -27,6 +27,7 @@ from book_bot.scrapers.europe import (
     EbayBooksScraper,
     GenericLinkBoardScraper,
     KleinanzeigenScraper,
+    SsComRssScraper,
 )
 from book_bot.scrapers.olx_group import OlxBooksScraper
 from book_bot.scrapers.poland import AllegroApiBooksScraper, AllegroLokalnieBooksScraper
@@ -80,13 +81,13 @@ class WorkflowSessionStats:
 
     def record_pass(self, reports: list[ScraperSiteReport]) -> None:
         self.total_passes += 1
-        active = [r for r in reports if not r.skipped]
-        if any(not r.success for r in active):
+        if any(not (r.success and not r.skipped) for r in reports):
             self.failed_passes += 1
 
-        for rep in active:
+        for rep in reports:
+            is_ok = rep.success and not rep.skipped
             self.total_site_attempts += 1
-            if rep.success:
+            if is_ok:
                 self.total_site_succeeded += 1
 
             entry = self._site_stats.setdefault(
@@ -103,14 +104,16 @@ class WorkflowSessionStats:
                 },
             )
             entry["attempts"] = int(entry["attempts"]) + 1
-            if rep.success:
+            if is_ok:
                 entry["succeeded"] = int(entry["succeeded"]) + 1
             else:
                 entry["failed"] = int(entry["failed"]) + 1
-                if rep.error_message:
+                if rep.skipped:
+                    entry["last_error"] = f"SKIPPED: {rep.skip_reason or 'disabled'}"
+                elif rep.error_message:
                     entry["last_error"] = rep.error_message
-            entry["offers_found"] = int(entry["offers_found"]) + len(rep.offers)
-            entry["new_books_found"] = int(entry["new_books_found"]) + int(rep.new_offers_count)
+            entry["offers_found"] = int(entry["offers_found"]) + (len(rep.offers) if not rep.skipped else 0)
+            entry["new_books_found"] = int(entry["new_books_found"]) + (int(rep.new_offers_count) if not rep.skipped else 0)
 
     def get_site_rows(self) -> list[dict[str, object]]:
         rows: list[dict[str, object]] = []
@@ -252,6 +255,7 @@ def build_default_scrapers() -> list[BaseBookScraper]:
         AbeBooksGroupScraper(domain="zvab.com", region="EU (DACH)", default_currency="EUR"),
         BooklookerScraper(),
         RuslaniaScraper(),
+        SsComRssScraper(),
     ]
     for cfg in EU_GENERIC_BOARD_CONFIGS:
         scrapers.append(GenericLinkBoardScraper(cfg))
@@ -448,10 +452,9 @@ class CoralineMonitorService:
         total_offers: int,
         new_alerts: int,
     ) -> str:
-        active = [r for r in reports if not r.skipped]
-        succeeded = [r for r in active if r.success]
-        failed = [r for r in active if not r.success]
-        skipped = [r for r in reports if r.skipped]
+        succeeded = [r for r in reports if r.success and not r.skipped]
+        failed = [r for r in reports if (not r.success) or r.skipped]
+        skipped_as_fail = [r for r in reports if r.skipped]
 
         self.last_run_reports = list(reports)
         self.last_run_failed_sites_count = len(failed)
@@ -459,13 +462,13 @@ class CoralineMonitorService:
         overall_status = (
             "SUCCESS"
             if not failed
-            else f"FAILED ({len(failed)}/{len(active)} sites failed)"
+            else f"FAILED ({len(failed)}/{len(reports)} sites failed)"
         )
         lines: list[str] = [
             "=" * 92,
             f"SCAN PASS #{tick_index + 1} | {started_at} -> {finished_at}",
             f"STATUS   : {overall_status}",
-            f"SUMMARY  : OK={len(succeeded)}/{len(active)} | FAILED={len(failed)} | SKIPPED={len(skipped)} | OFFERS={total_offers} | ALERTS={new_alerts}",
+            f"SUMMARY  : OK={len(succeeded)}/{len(reports)} | FAILED={len(failed)} (skipped_as_fail={len(skipped_as_fail)}) | OFFERS={total_offers} | ALERTS={new_alerts}",
             "=" * 92,
         ]
 
@@ -473,31 +476,27 @@ class CoralineMonitorService:
             lines.append("SUCCEEDED SITES & SCRAPED QUERY URLS:")
             for r in succeeded:
                 lines.append(
-                    f"  [OK]     {r.source:<22} ({r.region:<12}, {r.interval_minutes:>2d}m) "
+                    f"  [OK]          {r.source:<22} ({r.region:<12}, {r.interval_minutes:>2d}m) "
                     f"| found={len(r.offers):<3} (new={r.new_offers_count}, cached={r.cached_offers_count}) "
                     f"| {r.duration_sec:.1f}s"
                 )
                 for u in r.urls_scraped:
-                    lines.append(f"             ↳ {format_logged_url_with_web_link(u)}")
+                    lines.append(f"                  ↳ {format_logged_url_with_web_link(u)}")
                 for off in r.offers:
-                    lines.append(f"             • {off.format_log_item_line()}")
+                    lines.append(f"                  • {off.format_log_item_line()}")
 
         if failed:
             lines.append("")
             lines.append("FAILED SITES & SCRAPED QUERY URLS:")
             for r in failed:
+                tag = "[FAILED/SKIP]" if r.skipped else "[FAILED]     "
+                err_txt = f"SKIPPED: {r.skip_reason or 'disabled'}" if r.skipped else (r.error_message or "unknown")
                 lines.append(
-                    f"  [FAILED] {r.source:<22} ({r.region:<12}, {r.interval_minutes:>2d}m) "
-                    f"| err={r.error_message or 'unknown'} | {r.duration_sec:.1f}s"
+                    f"  {tag} {r.source:<22} ({r.region:<12}, {r.interval_minutes:>2d}m) "
+                    f"| err={err_txt} | {r.duration_sec:.1f}s"
                 )
                 for u in r.urls_scraped:
-                    lines.append(f"             ↳ {format_logged_url_with_web_link(u)}")
-
-        if skipped:
-            lines.append("")
-            lines.append("SKIPPED SITES (config-gated):")
-            for r in skipped:
-                lines.append(f"  [SKIP]   {r.source:<22} | {r.skip_reason}")
+                    lines.append(f"                  ↳ {format_logged_url_with_web_link(u)}")
 
         lines.append("")
         lines.append(
@@ -509,7 +508,11 @@ class CoralineMonitorService:
         lines.append(
             "ИТОГО ЗА ПРОГОН — ОШИБКИ ({}): {}".format(
                 len(failed),
-                ", ".join(f"{r.source} [{r.error_message or 'err'}]" for r in failed) or "нет",
+                ", ".join(
+                    f"{r.source} [SKIPPED: {r.skip_reason}]" if r.skipped else f"{r.source} [{r.error_message or 'err'}]"
+                    for r in failed
+                )
+                or "нет",
             )
         )
         lines.append("=" * 92)

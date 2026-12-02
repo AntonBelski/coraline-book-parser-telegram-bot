@@ -48,11 +48,15 @@ class AntiBlockHttpClient:
         self._domain_last_call: dict[str, float] = {}
         self._url_locks: dict[str, asyncio.Lock] = {}
         self._response_cache: dict[tuple[str, bool], tuple[float, int, str, dict[str, str]]] = {}
+        self._sticky_ru_proxy: str | None = None
+        self._sticky_proxy: str | None = None
         self.total_requests_made: int = 0
         self.requests_by_domain: dict[str, int] = {}
 
     def clear_cache(self) -> None:
         self._response_cache.clear()
+        self._sticky_ru_proxy = None
+        self._sticky_proxy = None
 
     def record_external_call(self, url: str) -> None:
         domain = urlparse(url).netloc.lower() or "unknown"
@@ -97,10 +101,15 @@ class AntiBlockHttpClient:
             self._domain_last_call[domain] = time.monotonic()
 
     def _choose_proxy(self, prefer_ru: bool = False) -> str | None:
+        # Hold one sticky proxy per pass so Avito / WAF sites do not see rapid IP hops mid-scan
         if prefer_ru and settings.ru_proxy_urls:
-            return random.choice(settings.ru_proxy_urls)
+            if self._sticky_ru_proxy not in settings.ru_proxy_urls:
+                self._sticky_ru_proxy = random.choice(settings.ru_proxy_urls)
+            return self._sticky_ru_proxy
         if settings.proxy_urls:
-            return random.choice(settings.proxy_urls)
+            if self._sticky_proxy not in settings.proxy_urls:
+                self._sticky_proxy = random.choice(settings.proxy_urls)
+            return self._sticky_proxy
         return None
 
     def _build_target_url_and_headers(
@@ -166,23 +175,32 @@ class AntiBlockHttpClient:
                 prefer_profile_order=prefer_profile_order,
             )
 
-            if status in (0, 403, 429, 503) and use_cf_worker_on_block and settings.cf_worker_proxy_url:
+            blocked_markers = (
+                "403 forbidden",
+                "warning: target url returned error 403",
+                "<title>just a moment...</title>",
+                "just a moment",
+                "attention required! | cloudflare",
+                "ddos-guard",
+                "доступ ограничен",
+                "проверка безопасности",
+            )
+            looks_blocked = status in (0, 403, 429, 503) or (
+                status == 200 and any(m in (text or "")[:16000].lower() for m in blocked_markers)
+            )
+
+            if looks_blocked and use_cf_worker_on_block and settings.cf_worker_proxy_url:
                 cf_url, cf_headers = self._build_target_url_and_headers(url, headers, use_cf_worker=True)
                 self.record_external_call(url)
                 status, text, resp_headers = await self._execute_get(
-                    cf_url, cf_headers, proxy, timeout, prefer_profile_order=prefer_profile_order
+                    cf_url, cf_headers, None, timeout, prefer_profile_order=prefer_profile_order
+                )
+                looks_blocked = status in (0, 403, 429, 503) or (
+                    status == 200 and any(m in (text or "")[:16000].lower() for m in blocked_markers)
                 )
 
-            blocked_markers = (
-                "403 Forbidden",
-                "Warning: Target URL returned error 403",
-                "<title>Just a moment...</title>",
-                "Attention Required! | Cloudflare",
-                "DDoS-Guard",
-                "Доступ ограничен",
-            )
             if (
-                status in (0, 403, 429, 503)
+                looks_blocked
                 and use_jina_html_on_block
                 and not url.startswith("https://r.jina.ai/")
             ):
@@ -196,13 +214,13 @@ class AntiBlockHttpClient:
                 await self._throttle_domain("r.jina.ai")
                 self.record_external_call(jina_url)
                 j_status, j_text, j_hdrs = await self._execute_get(
-                    jina_url, jina_headers, proxy, timeout=24.0, retry_on_429=True
+                    jina_url, jina_headers, None, timeout=24.0, retry_on_429=True
                 )
                 if (
                     j_status == 200
                     and j_text
                     and len(j_text) > 1000
-                    and not any(m in j_text[:2500] for m in blocked_markers)
+                    and not any(m in j_text[:2500].lower() for m in blocked_markers)
                 ):
                     status, text, resp_headers = 200, j_text, j_hdrs
 

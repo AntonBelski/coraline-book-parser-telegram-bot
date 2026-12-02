@@ -1,10 +1,14 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import re
+import time
+import xml.etree.ElementTree as ET
 from dataclasses import dataclass
 from urllib.parse import quote
 from bs4 import BeautifulSoup
+import httpx
 
 from book_bot.config import settings
 from book_bot.models import BookOffer
@@ -151,9 +155,13 @@ class KleinanzeigenScraper(BaseBookScraper):
 
 
 class EbayBooksScraper(BaseBookScraper):
-    """eBay DE & PL sorted by newly listed (`_sop=10`) with Safari TLS impersonation."""
+    """Official eBay Browse API (`sort=newlyListed`) with HTML fallback for eBay DE & PL."""
 
     interval_minutes = 5
+    MARKETPLACE_IDS: dict[str, str] = {
+        "ebay.de": "EBAY_DE",
+        "ebay.pl": "EBAY_PL",
+    }
 
     def __init__(self, domain: str, region: str, default_currency: str) -> None:
         super().__init__()
@@ -161,8 +169,114 @@ class EbayBooksScraper(BaseBookScraper):
         self.domain = domain
         self.region = region
         self.default_currency = default_currency
+        self._token: str | None = None
+        self._token_expires_at: float = 0.0
+
+    async def _get_browse_token(self) -> str | None:
+        if not settings.ebay_client_id or not settings.ebay_client_secret:
+            return None
+        if self._token and time.time() < self._token_expires_at - 60:
+            return self._token
+        creds = f"{settings.ebay_client_id}:{settings.ebay_client_secret}".encode()
+        b64 = base64.b64encode(creds).decode()
+        token_url = "https://api.ebay.com/identity/v1/oauth2/token"
+        http_client.record_external_call(token_url)
+        async with httpx.AsyncClient(timeout=14.0) as client:
+            resp = await client.post(
+                token_url,
+                headers={
+                    "Authorization": f"Basic {b64}",
+                    "Content-Type": "application/x-www-form-urlencoded",
+                },
+                data={
+                    "grant_type": "client_credentials",
+                    "scope": "https://api.ebay.com/oauth/api_scope",
+                },
+            )
+            if resp.status_code == 200:
+                data = resp.json()
+                self._token = data.get("access_token")
+                self._token_expires_at = time.time() + int(data.get("expires_in", 7200))
+                return self._token
+            self._record_failure(f"eBay OAuth HTTP {resp.status_code}")
+        return None
+
+    async def _fetch_via_browse_api(self, token: str) -> list[BookOffer]:
+        marketplace_id = self.MARKETPLACE_IDS.get(self.domain, "EBAY_DE")
+        queries = (
+            ("9785170596270", "9785271240010", "Коралина Гейман", "Koralina Gaiman")
+            if self.domain == "ebay.pl"
+            else ("9785170596270", "9785271240010", "Коралина Гейман")
+        )
+        offers: list[BookOffer] = []
+        any_200 = False
+        async with httpx.AsyncClient(timeout=18.0) as client:
+            for q in queries:
+                url = (
+                    "https://api.ebay.com/buy/browse/v1/item_summary/search"
+                    f"?q={quote(q)}&sort=newlyListed&limit=40"
+                )
+                self._record_url(url)
+                http_client.record_external_call(url)
+                resp = await client.get(
+                    url,
+                    headers={
+                        "Authorization": f"Bearer {token}",
+                        "X-EBAY-C-MARKETPLACE-ID": marketplace_id,
+                        "Accept": "application/json",
+                    },
+                )
+                if resp.status_code != 200:
+                    self._record_failure(f"Browse API HTTP {resp.status_code} on {url}")
+                    continue
+                any_200 = True
+                data = resp.json()
+                for idx, item in enumerate(data.get("itemSummaries") or []):
+                    title = str(item.get("title") or "").strip()
+                    item_url = str(item.get("itemWebUrl") or "").split("?")[0]
+                    raw_id = str(item.get("itemId") or f"ebay-{idx}")
+                    m = re.search(r"\|(\d+)\|", raw_id)
+                    ext_id = m.group(1) if m else raw_id
+                    if not title or not item_url:
+                        continue
+                    price_obj = item.get("price") or {}
+                    price_val = parse_price_number(str(price_obj.get("value") or ""))
+                    curr = str(price_obj.get("currency") or self.default_currency).upper()
+                    loc_obj = item.get("itemLocation") or {}
+                    loc = ", ".join(
+                        str(x) for x in (loc_obj.get("city"), loc_obj.get("country")) if x
+                    ) or self.region
+                    desc_parts = [
+                        str(item.get("shortDescription") or ""),
+                        str(item.get("condition") or ""),
+                    ]
+                    off = build_classified_offer(
+                        title=title,
+                        description=" ".join(p for p in desc_parts if p),
+                        source=self.source_name,
+                        region=self.region,
+                        url=item_url,
+                        external_id=ext_id,
+                        price_amount=price_val,
+                        currency=curr,
+                        location=loc,
+                        condition=str(item.get("condition") or "Used / Unknown"),
+                        query_used=q,
+                        published_at=item.get("itemOriginDate"),
+                    )
+                    if off:
+                        offers.append(off)
+        if any_200:
+            self.last_error = None
+        return offers
 
     async def fetch_offers(self) -> list[BookOffer]:
+        if settings.ebay_client_id and settings.ebay_client_secret:
+            token = await self._get_browse_token()
+            if not token:
+                return []
+            return await self._fetch_via_browse_api(token)
+
         allowed, skip_reason = settings.should_run_strict_waf()
         if not allowed:
             self._mark_skipped(f"{skip_reason} (eBay datacenter IP block)")
@@ -178,7 +292,8 @@ class EbayBooksScraper(BaseBookScraper):
                 url, prefer_profile_order=(0, 1), timeout=22.0
             )
             if status != 200 or not html or is_waf_challenge_page(html):
-                self._record_failure(f"HTTP {status} on {url}")
+                hint = " [configure free EBAY_CLIENT_ID/EBAY_CLIENT_SECRET for Browse API or PROXY_URLS/CF_WORKER_PROXY_URL]"
+                self._record_failure(f"HTTP {status} on {url}{hint}")
                 continue
             any_200 = True
 
@@ -224,6 +339,65 @@ class EbayBooksScraper(BaseBookScraper):
         if any_200:
             self.last_error = None
         return offers
+
+
+class SsComRssScraper(BaseBookScraper):
+    """SS.com (Latvia) Books section via official 5-minute RSS feed (`ttl=5`)."""
+
+    source_name = "ss.com"
+    region = "BALTICS (LV)"
+    interval_minutes = 5
+
+    @staticmethod
+    def _parse_rss_xml(xml_text: str) -> list[BookOffer]:
+        root = ET.fromstring(xml_text)
+        offers: list[BookOffer] = []
+        for idx, item in enumerate(root.findall(".//item")):
+            title = " ".join((item.findtext("title") or "").split())
+            link = (item.findtext("link") or "").strip()
+            raw_desc = item.findtext("description") or ""
+            pub_date = (item.findtext("pubDate") or "").strip() or None
+            if not title or not link:
+                continue
+            desc_clean = " ".join(BeautifulSoup(raw_desc, "lxml").get_text(" ").split())
+            m = re.search(r"/([a-z0-9]+)\.html", link, re.I)
+            ext_id = m.group(1) if m else f"ss-{idx}-{abs(hash(link)) % 1000000}"
+            combined_txt = f"{title} {desc_clean}"
+            price_val = parse_price_number(combined_txt)
+            off = build_classified_offer(
+                title=title,
+                description=desc_clean,
+                source="ss.com",
+                region="BALTICS (LV)",
+                url=link,
+                external_id=ext_id,
+                price_amount=price_val,
+                currency=detect_currency(combined_txt, default="EUR"),
+                location="Латвия (SS.COM)",
+                query_used="RSS books",
+                published_at=pub_date,
+                is_book_category=True,
+            )
+            if off:
+                offers.append(off)
+        return offers
+
+    async def fetch_offers(self) -> list[BookOffer]:
+        url = "https://www.ss.com/ru/entertainment/books/rss/"
+        self._record_url(url)
+        status, xml_text, _ = await http_client.get_text(
+            url, use_jina_html_on_block=False, timeout=20.0
+        )
+        if status != 200 or not xml_text or "<rss" not in xml_text[:1000].lower():
+            self._record_failure(f"RSS HTTP {status} on {url}")
+            return []
+        try:
+            offers = self._parse_rss_xml(xml_text)
+            self.last_error = None
+            return offers
+        except ET.ParseError as exc:
+            self._record_failure(f"RSS XML parse error on {url}: {exc}")
+            return []
 
 
 class AbeBooksGroupScraper(BaseBookScraper):
@@ -377,7 +551,12 @@ class GenericLinkBoardScraper(BaseBookScraper):
             self._record_url(url)
             status, html, _ = await http_client.get_text(url, prefer_profile_order=(1, 0))
             if status != 200 or not html or is_waf_challenge_page(html):
-                self._record_failure(f"HTTP {status} / WAF on {url}")
+                hint = (
+                    " [configure CF_WORKER_PROXY_URL or PROXY_URLS]"
+                    if self.cfg.requires_strict_waf and not (settings.proxy_urls or settings.cf_worker_proxy_url)
+                    else ""
+                )
+                self._record_failure(f"HTTP {status} / WAF on {url}{hint}")
                 continue
             any_200 = True
 
@@ -448,19 +627,6 @@ EU_GENERIC_BOARD_CONFIGS: tuple[GenericBoardConfig, ...] = (
         link_pattern=r"/skelbimai/.*-\d+\.html",
         default_currency="EUR",
         interval_minutes=15,
-        requires_strict_waf=True,
-    ),
-    GenericBoardConfig(
-        source_name="ss.com",
-        region="BALTICS (LV)",
-        base_url="https://www.ss.com",
-        search_urls=(
-            ("Коралина", f"https://www.ss.com/ru/entertainment/books/search-result/?q={quote('Коралина')}"),
-        ),
-        link_pattern=r"/msg/.*\.html",
-        default_currency="EUR",
-        interval_minutes=15,
-        is_book_category=True,
         requires_strict_waf=True,
     ),
     GenericBoardConfig(

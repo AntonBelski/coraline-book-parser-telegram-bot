@@ -61,8 +61,10 @@ jobs:
           JINA_API_KEY: ${{ secrets.JINA_API_KEY }}
           ALLEGRO_CLIENT_ID: ${{ secrets.ALLEGRO_CLIENT_ID }}
           ALLEGRO_CLIENT_SECRET: ${{ secrets.ALLEGRO_CLIENT_SECRET }}
-          ENABLE_AVITO_SCRAPER: ${{ vars.ENABLE_AVITO_SCRAPER || 'auto' }}
-          ENABLE_STRICT_WAF_SITES: ${{ vars.ENABLE_STRICT_WAF_SITES || 'auto' }}
+          EBAY_CLIENT_ID: ${{ secrets.EBAY_CLIENT_ID }}
+          EBAY_CLIENT_SECRET: ${{ secrets.EBAY_CLIENT_SECRET }}
+          ENABLE_AVITO_SCRAPER: ${{ vars.ENABLE_AVITO_SCRAPER || 'true' }}
+          ENABLE_STRICT_WAF_SITES: ${{ vars.ENABLE_STRICT_WAF_SITES || 'true' }}
         run: |
           if [ "${{ inputs.run_once }}" = "true" ]; then
             python -m book_bot.main --once --sync-git-db

@@ -108,6 +108,7 @@ async def _fetch_olx_detail(offer: BookOffer) -> Optional[str]:
 
 async def _fetch_html_detail(offer: BookOffer) -> Optional[str]:
     is_avito = offer.source == "avito.ru"
+    is_ru_waf = offer.source in ("avito.ru", "alib.ru", "meshok.net", "farpost.ru")
     is_vinted = offer.source.startswith("vinted.")
     for attempt in range(2):
         status, html, _ = await http_client.get_text(
@@ -115,7 +116,8 @@ async def _fetch_html_detail(offer: BookOffer) -> Optional[str]:
             timeout=14.0,
             use_cache=(attempt == 0),
             use_jina_html_on_block=(not is_avito),
-            prefer_ru_proxy=is_avito,
+            use_cf_worker_on_block=(not is_avito),
+            prefer_ru_proxy=is_ru_waf,
             prefer_profile_order=(1, 0) if not is_avito else (0, 1),
         )
         if status == 200 and html and not is_waf_challenge_page(html):
