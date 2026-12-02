@@ -184,7 +184,7 @@ class LiveLibBookswapScraper(BaseBookScraper):
 
     source_name = "livelib.ru"
     region = "RU"
-    interval_minutes = 15
+    interval_minutes = 5
 
     async def fetch_offers(self) -> list[BookOffer]:
         url = f"https://www.livelib.ru/bookswap?filter[search]={quote('Коралина')}"
@@ -237,7 +237,7 @@ class RuslaniaScraper(BaseBookScraper):
 
     source_name = "ruslania.com"
     region = "EU"
-    interval_minutes = 60
+    interval_minutes = 5
 
     async def fetch_offers(self) -> list[BookOffer]:
         urls = (

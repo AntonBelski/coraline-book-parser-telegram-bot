@@ -115,6 +115,45 @@ class Database:
                 rows = await cur.fetchall()
                 return [int(r[0]) for r in rows]
 
+    async def get_seen_keys(self) -> set[tuple[str, str]]:
+        """Return all `(source, external_id)` pairs already processed in previous runs."""
+        async with aiosqlite.connect(self.db_path) as db:
+            async with db.execute("SELECT source, external_id FROM seen_offers;") as cur:
+                rows = await cur.fetchall()
+                return {(str(r[0]), str(r[1])) for r in rows}
+
+    async def mark_rejected_seen(self, offer: BookOffer, reject_reason: str) -> None:
+        """Cache a detail-rejected listing ID so it is never fetched or alerted again."""
+        now_iso = datetime.now(timezone.utc).isoformat()
+        async with aiosqlite.connect(self.db_path) as db:
+            await db.execute(
+                """
+                INSERT INTO seen_offers (
+                    source, external_id, fingerprint, title, url, match_level,
+                    item_price_original, currency_original, item_price_pln,
+                    location, first_seen_at, last_seen_at
+                )
+                VALUES (?, ?, ?, ?, ?, 'REJECTED', ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(source, external_id) DO UPDATE SET
+                    match_level='REJECTED',
+                    last_seen_at=excluded.last_seen_at;
+                """,
+                (
+                    offer.source,
+                    offer.external_id,
+                    offer.fingerprint,
+                    f"{offer.title} [{reject_reason}]"[:140],
+                    offer.url,
+                    offer.item_price_original,
+                    offer.currency_original,
+                    offer.item_price_pln,
+                    offer.location,
+                    now_iso,
+                    now_iso,
+                ),
+            )
+            await db.commit()
+
     async def upsert_offer(self, offer: BookOffer) -> Optional[float]:
         """Record listing in `seen_offers` and return previous PLN price if price dropped."""
         now_iso = datetime.now(timezone.utc).isoformat()
@@ -166,22 +205,23 @@ class Database:
 
     async def should_notify_offer(self, chat_id: int, offer: BookOffer) -> bool:
         """
-        Return True if `(chat_id, source, external_id)` has not been notified yet
-        OR its PLN price dropped by >= 1.0 PLN since the last alert.
+        Strict per-site ID deduplication: return True only if `(source, external_id)`
+        was not rejected AND `(chat_id, source, external_id)` has never been notified before.
         """
         async with aiosqlite.connect(self.db_path) as db:
             async with db.execute(
-                "SELECT notified_price_pln FROM notified_offers WHERE chat_id=? AND source=? AND external_id=?;",
+                "SELECT match_level FROM seen_offers WHERE source=? AND external_id=?;",
+                (offer.source, offer.external_id),
+            ) as cur:
+                seen_row = await cur.fetchone()
+            if seen_row and seen_row[0] == "REJECTED":
+                return False
+            async with db.execute(
+                "SELECT 1 FROM notified_offers WHERE chat_id=? AND source=? AND external_id=?;",
                 (chat_id, offer.source, offer.external_id),
             ) as cur:
                 row = await cur.fetchone()
-        if row is None:
-            return True
-        old_price = row[0]
-        if old_price is not None and offer.item_price_pln is not None:
-            if offer.item_price_pln <= float(old_price) - 1.0:
-                return True
-        return False
+        return row is None
 
     async def mark_offer_notified(self, chat_id: int, offer: BookOffer) -> None:
         now_iso = datetime.now(timezone.utc).isoformat()
@@ -217,6 +257,7 @@ class Database:
                 """
                 SELECT source, title, url, match_level, item_price_original, currency_original, item_price_pln, last_seen_at
                 FROM seen_offers
+                WHERE match_level != 'REJECTED'
                 ORDER BY
                     CASE match_level
                         WHEN 'EXACT_ISBN' THEN 1

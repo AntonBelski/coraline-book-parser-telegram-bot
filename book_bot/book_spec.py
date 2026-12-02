@@ -1,17 +1,30 @@
 from __future__ import annotations
 
 import re
+from dataclasses import dataclass, field
 from typing import Optional
 
 from book_bot.models import TARGET_ISBN_DIGITS
 
-STOP_KEYWORDS: tuple[str, ...] = (
+ORIGINAL_EDITION_FACTS: dict[str, str] = {
+    "title": "Коралина в Стране Кошмаров / Коралина",
+    "author": "Нил Гейман (Neil Gaiman)",
+    "isbns": "978-5-17-059627-0 (АСТ) / 978-5-271-24001-0 (Астрель)",
+    "publishers": "АСТ, Астрель, Скрипторий 2003 (Mainstream)",
+    "years": "2009 (7500 / 3000 экз.), доп. тираж 2010 (5000 экз.)",
+    "series_cover": "Кино / кинообложка (Sophia Quach), ч/б илл. Дэйва Маккина",
+    "binding": "Мягкая обложка",
+    "pages": "219–224 стр.",
+    "format": "70×90/16 (170×215 мм / 165×210 мм), серая/офсетная бумага",
+    "translator": "Елена Кононенко",
+    "language": "Русский",
+}
+
+NON_BOOK_TOY_OR_MERCH_KEYWORDS: tuple[str, ...] = (
     "dvd",
     "blu-ray",
     "bluray",
     "мультфильм",
-    "фильм",
-    "film",
     "soundtrack",
     "винил",
     "vinyl",
@@ -25,6 +38,9 @@ STOP_KEYWORDS: tuple[str, ...] = (
     "doll",
     "фигурк",
     "figurine",
+    "игрушк",
+    "тип: игрушки",
+    "мягкая игрушка",
     "брелок",
     "bagcharm",
     "keychain",
@@ -47,45 +63,52 @@ STOP_KEYWORDS: tuple[str, ...] = (
     "alpaki",
     "filiżanka",
     "korale",
+)
+
+STOP_KEYWORDS: tuple[str, ...] = NON_BOOK_TOY_OR_MERCH_KEYWORDS + (
+    "фильм",
+    "film",
     "читаем в оригинале",
+    "билингва",
+    "метод чтения",
     "уровень 4",
     "upper-intermediate",
     "крис ридделл",
+    "кріс рідделл",
+    "рідделл",
     "ридделл",
     "riddell",
     "крейг расселл",
+    "p. craig russell",
     "графический роман",
     "graphic novel",
     "manga",
     "комикс",
     "komiks",
+    "книга на английском",
     "на английском",
     "английский язык",
     "english edition",
+    "in english",
+    "українською",
+    "на украинском",
+    "тверда обкладинка",
+    "tajna ogledala",
+    "tajemnicze drzwi",
+    "kniha koralina",
     "language: french",
     "language: german",
     "language: spanish",
     "language: italian",
     "język angielski",
+    "język polski",
     "po angielsku",
     "po polsku",
+    "на польском",
+    "auf deutsch",
+    "en français",
 )
 
-EDITION_POSITIVE_HINTS: tuple[str, ...] = (
-    "2009",
-    "2010",
-    "астрель",
-    "кононенко",
-    "224",
-    "скрипторий",
-    "sophia",
-    "маккин",
-    "mckean",
-    "стране кошмаров",
-    "мягк",
-)
-
-# Books on Russian/Belarusian/Ukrainian platforms by other authors titled "Каролина"
 NON_GAIMAN_KAROLINA_HINTS: tuple[str, ...] = (
     "каролина черри",
     "черри",
@@ -103,6 +126,25 @@ NON_GAIMAN_KAROLINA_HINTS: tuple[str, ...] = (
     "каролина павлова",
 )
 
+PROBABILITY_LABELS_RU: dict[str, str] = {
+    "VERY_HIGH": "ОЧЕНЬ ВЫСОКАЯ",
+    "HIGH": "ВЫСОКАЯ",
+    "MEDIUM": "СРЕДНЯЯ",
+    "LOW": "НИЗКАЯ",
+}
+
+
+@dataclass
+class ProbabilityResult:
+    accepted: bool
+    level: str  # VERY_HIGH | HIGH | MEDIUM | LOW | REJECT
+    label_ru: str
+    score: int
+    positive_signals: list[str] = field(default_factory=list)
+    negative_signals: list[str] = field(default_factory=list)
+    reason: str = ""
+    match_level: str = "CANDIDATE"  # EXACT_ISBN | EDITION_HINT | CANDIDATE | TYPO_CANDIDATE | REJECT
+
 
 def normalize_isbn_digits(text: str) -> str:
     return re.sub(r"[^0-9xX]", "", text or "").upper()
@@ -113,14 +155,24 @@ def has_target_isbn(text: str) -> Optional[str]:
     for isbn in TARGET_ISBN_DIGITS:
         if isbn in digits:
             return isbn
-    # Also check raw hyphenated forms in text
     for raw in ("978-5-17-059627-0", "978-5-271-24001-0"):
         if raw in (text or ""):
             return raw.replace("-", "")
     return None
 
 
-def classify_book_listing(
+def find_other_isbn(text: str) -> Optional[str]:
+    """Return a non-target 13-digit 978/979 ISBN found in `text`, if any."""
+    if not text:
+        return None
+    for m in re.finditer(r"\b(97[89](?:[-\s]?\d){10})\b", text):
+        digits = re.sub(r"[^0-9]", "", m.group(1))
+        if len(digits) == 13 and digits not in TARGET_ISBN_DIGITS:
+            return digits
+    return None
+
+
+def score_book_probability(
     title: str,
     description: str = "",
     *,
@@ -128,31 +180,86 @@ def classify_book_listing(
     is_book_category: bool = False,
     allow_karolina_typo: bool = False,
     require_title_match: bool = False,
-) -> tuple[bool, str, str]:
+) -> ProbabilityResult:
     """
-    Evaluate whether a listing is a valid candidate for:
-      Neil Gaiman - Коралина / Коралина в Стране Кошмаров
-      (ISBN 978-5-17-059627-0 / 978-5-271-24001-0, AST/Astrel 2009-2010).
+    Score how likely a listing is the exact target AST/Astrel 2009-2010 edition of
+    Neil Gaiman's 'Коралина' (ISBN 978-5-17-059627-0 / 978-5-271-24001-0).
 
-    Returns (accepted, match_level, reason).
+    Thresholds:
+      >= 75 -> VERY_HIGH (ОЧЕНЬ ВЫСОКАЯ)
+      45-74 -> HIGH (ВЫСОКАЯ)
+      20-44 -> MEDIUM (СРЕДНЯЯ)
+      < 20  -> LOW (НИЗКАЯ)
     """
     combined = f"{title or ''} {description or ''}".strip()
     lower = combined.lower()
     title_lower = (title or "").lower()
 
-    # 1. Exact ISBN match always wins (unless clearly a non-book item)
+    # Reject toys/DVD/merch even if someone pasted an ISBN in a template
+    for merch_kw in NON_BOOK_TOY_OR_MERCH_KEYWORDS:
+        if merch_kw in lower:
+            return ProbabilityResult(
+                accepted=False,
+                level="REJECT",
+                label_ru="ОТКЛОНЕНО",
+                score=0,
+                reason=f"stop-word: {merch_kw.strip()}",
+                match_level="REJECT",
+            )
+
     matched_isbn = has_target_isbn(combined)
     if matched_isbn:
-        return True, "EXACT_ISBN", f"Exact ISBN {matched_isbn}"
+        pos = [f"ISBN {matched_isbn}"]
+        score = 98
+        if re.search(r"\b(2009|2010)\b", lower):
+            pos.append("год 2009/2010")
+            score = 100
+        if "астрель" in lower or "astrel" in lower:
+            pos.append("изд. Астрель")
+            score = 100
+        if re.search(r"коралин|koralin|coralin", lower):
+            pos.append("название «Коралина»")
+        return ProbabilityResult(
+            accepted=True,
+            level="VERY_HIGH",
+            label_ru=PROBABILITY_LABELS_RU["VERY_HIGH"],
+            score=score,
+            positive_signals=pos,
+            reason=f"Exact ISBN {matched_isbn}",
+            match_level="EXACT_ISBN",
+        )
 
-    # 2. Reject obvious non-book / wrong-edition items
+    other_isbn = find_other_isbn(combined)
+    if other_isbn:
+        return ProbabilityResult(
+            accepted=False,
+            level="REJECT",
+            label_ru="ОТКЛОНЕНО",
+            score=0,
+            reason=f"wrong ISBN: {other_isbn}",
+            match_level="REJECT",
+        )
+
     for bad in STOP_KEYWORDS:
         if bad in lower:
-            return False, "REJECT", f"stop-word: {bad.strip()}"
+            return ProbabilityResult(
+                accepted=False,
+                level="REJECT",
+                label_ru="ОТКЛОНЕНО",
+                score=0,
+                reason=f"stop-word: {bad.strip()}",
+                match_level="REJECT",
+            )
 
-    # Reject explicit modern reprint catalog cards (e.g. "Год выхода 2022")
     if re.search(r"год\s+(?:выхода|издания)\s*[:\-]?\s*20(?:1[3-9]|2[0-9])", lower):
-        return False, "REJECT", "newer edition publication year"
+        return ProbabilityResult(
+            accepted=False,
+            level="REJECT",
+            label_ru="ОТКЛОНЕНО",
+            score=0,
+            reason="newer edition publication year",
+            match_level="REJECT",
+        )
 
     title_has_koralina = bool(
         re.search(r"(коралин[аеуы]|коралін[аеуи]|koralin[aey]|coralin[ea])", title_lower)
@@ -166,50 +273,207 @@ def classify_book_listing(
         re.search(r"(гейман|gaiman|gejman|geiman|ніл\s+гейман|нил\s+гейман)", lower)
     )
 
-    # Reject completely unrelated titles (e.g. OLX Poland fuzzy-matching Karolina)
     if not has_koralina and not (allow_karolina_typo and has_karolina):
-        # Allow a rare case where seller wrote only "Нил Гейман" + "стране кошмаров"
         if not (has_gaiman and "кошмар" in lower):
-            return False, "REJECT", "no Coraline/Koralina/Коралина title match"
+            return ProbabilityResult(
+                accepted=False,
+                level="REJECT",
+                label_ru="ОТКЛОНЕНО",
+                score=0,
+                reason="no Coraline/Koralina/Коралина title match",
+                match_level="REJECT",
+            )
 
-    if has_karolina and not has_koralina:
+    is_karolina_only = has_karolina and not has_koralina
+    if is_karolina_only:
         for bad_k in NON_GAIMAN_KAROLINA_HINTS:
             if bad_k in lower:
-                return False, "REJECT", f"non-Gaiman Karolina ({bad_k})"
-        if has_gaiman or any(h in lower for h in ("кошмар", "астрель", "аст", "2009", "2010", "кононенко")):
-            return True, "TYPO_CANDIDATE", "Каролина typo + Gaiman/edition hint"
-        if allow_karolina_typo and is_book_category:
-            # Explicit user request: also monitor Avito Books section for 'Каролина'
-            return True, "TYPO_CANDIDATE", "Каролина in Books section (check photo)"
-        return False, "REJECT", "Каролина without Gaiman/book context"
+                return ProbabilityResult(
+                    accepted=False,
+                    level="REJECT",
+                    label_ru="ОТКЛОНЕНО",
+                    score=0,
+                    reason=f"non-Gaiman Karolina ({bad_k})",
+                    match_level="REJECT",
+                )
+        if not (
+            has_gaiman
+            or any(h in lower for h in ("кошмар", "астрель", "аст", "2009", "2010", "кононенко"))
+            or (allow_karolina_typo and is_book_category)
+        ):
+            return ProbabilityResult(
+                accepted=False,
+                level="REJECT",
+                label_ru="ОТКЛОНЕНО",
+                score=0,
+                reason="Каролина without Gaiman/book context",
+                match_level="REJECT",
+            )
 
-    # Reject non-Russian editions on EU/PL/CZ platforms unless title/text has Cyrillic or Russian hint
     if "coraline" in title_lower and not re.search(r"[а-яё]", lower):
         if not any(
             h in lower
-            for h in (
-                "rosyjsk",
-                "russisch",
-                "russian",
-                "russe",
-                "rusų",
-                "rus",
-                "ast",
-                "аст",
-                "2009",
-                "2010",
-            )
+            for h in ("rosyjsk", "russisch", "russian", "russe", "rusų", "rus", "ast", "аст", "2009", "2010")
         ):
-            return False, "REJECT", "foreign-language Coraline without Russian marker"
+            return ProbabilityResult(
+                accepted=False,
+                level="REJECT",
+                label_ru="ОТКЛОНЕНО",
+                score=0,
+                reason="foreign-language Coraline without Russian marker",
+                match_level="REJECT",
+            )
 
-    matched_hints = [h for h in EDITION_POSITIVE_HINTS if h in lower]
-    if matched_hints:
-        return True, "EDITION_HINT", f"hints: {', '.join(matched_hints[:4])}"
+    if not (
+        is_karolina_only
+        or has_gaiman
+        or is_book_category
+        or any(w in lower for w in ("книга", "книг", "knyga", "książka", "ksiazka", "buch", "book", "стране кошмаров"))
+    ):
+        return ProbabilityResult(
+            accepted=False,
+            level="REJECT",
+            label_ru="ОТКЛОНЕНО",
+            score=0,
+            reason="insufficient book/author signals",
+            match_level="REJECT",
+        )
 
-    if has_gaiman:
-        return True, "CANDIDATE", "Коралина + Гейман/Gaiman (verify edition by photo)"
+    # Compute additive probability score
+    score = 0
+    pos_signals: list[str] = []
+    neg_signals: list[str] = []
 
-    if is_book_category or any(w in lower for w in ("книга", "книг", "knyga", "książka", "ksiazka", "buch", "book")):
-        return True, "CANDIDATE", "Коралина in book context (verify edition)"
+    if is_karolina_only:
+        if has_gaiman:
+            score += 15
+            pos_signals.append("«Каролина» + Гейман")
+        else:
+            score += 5
+            pos_signals.append("опечатка «Каролина» в разделе Книги")
+    else:
+        if has_gaiman:
+            score += 25
+            pos_signals.append("Коралина + Гейман")
+        else:
+            score += 15
+            pos_signals.append("Коралина (раздел книг)")
 
-    return False, "REJECT", "insufficient book/author signals"
+    has_2009_2010 = bool(re.search(r"\b(2009|2010)\b", lower))
+    if has_2009_2010:
+        score += 25
+        pos_signals.append("год 2009/2010")
+
+    if "астрель" in lower or "astrel" in lower:
+        score += 25
+        pos_signals.append("изд. Астрель")
+
+    if any(k in lower for k in ("скрипторий", "sophia quach", "кинообложк", "movie tie-in", "серия кино")):
+        score += 20
+        pos_signals.append("серия Кино / кинообложка / Скрипторий")
+
+    if any(k in lower for k in ("мягк", "paperback", "softcover", "покет")):
+        score += 15
+        pos_signals.append("мягкая обложка")
+
+    if "стране кошмаров" in lower or "strane koshmarov" in lower:
+        score += 15
+        pos_signals.append("«в Стране Кошмаров»")
+
+    if "кононенко" in lower or "kononenko" in lower:
+        score += 15
+        pos_signals.append("пер. Кононенко")
+
+    if "маккин" in lower or "mckean" in lower:
+        score += 15
+        pos_signals.append("илл. Д. Маккина")
+
+    if re.search(r"\b(219|220|224)\s*(?:с\.|стр|pages|p\.)", lower) or re.search(r"страниц\s*[:\-]?\s*(219|220|224)\b", lower):
+        score += 15
+        pos_signals.append("219–224 стр.")
+
+    if re.search(r"(70[xх×]90/16|170[xх×]215|165[xх×]210)", lower):
+        score += 15
+        pos_signals.append("формат 70×90/16")
+
+    if re.search(r"(?<![а-яa-z])(аст|ast)(?![а-яa-z])", lower):
+        score += 10
+        pos_signals.append("изд. АСТ")
+
+    if any(k in lower for k in ("русск", "russian", "rosyjsk", "russisch", "russe")) and not re.search(r"[а-яё]{4,}", title_lower):
+        score += 10
+        pos_signals.append("указан русский язык")
+
+    # Negative / conflicting signals
+    if any(k in lower for k in ("твёрд", "тверд", "hardcover", "twarda oprawa", "gebunden")):
+        score -= 25
+        neg_signals.append("твёрдый переплёт")
+
+    newer_years = re.findall(r"\b(20(?:1[2-9]|2[0-9]))\b", lower)
+    if newer_years and not has_2009_2010:
+        score -= 25
+        neg_signals.append(f"упомянут год {newer_years[0]}")
+
+    other_pages = re.search(r"\b(160|192|208|256|320)\s*(?:с\.|стр|pages|p\.)", lower)
+    if other_pages:
+        score -= 20
+        neg_signals.append(f"другой объём ({other_pages.group(1)} стр.)")
+
+    if any(k in lower for k in ("комплект", "набор", "zestaw", "pakiet", "лотом", "серия книг")) or re.search(r"\b[2-9]x\b", lower):
+        score -= 10
+        neg_signals.append("комплект/лот из нескольких книг")
+
+    score = max(5, min(95, score))
+
+    if score >= 75:
+        level = "VERY_HIGH"
+    elif score >= 45:
+        level = "HIGH"
+    elif score >= 20:
+        level = "MEDIUM"
+    else:
+        level = "LOW"
+
+    if is_karolina_only:
+        match_level = "TYPO_CANDIDATE"
+    elif any(k in pos_signals for k in ("год 2009/2010", "изд. Астрель", "«в Стране Кошмаров»", "мягкая обложка", "пер. Кононенко", "илл. Д. Маккина")):
+        match_level = "EDITION_HINT"
+    else:
+        match_level = "CANDIDATE"
+
+    reason_parts = list(pos_signals)
+    if neg_signals:
+        reason_parts.append("минусы: " + ", ".join(neg_signals))
+    reason = "; ".join(reason_parts) if reason_parts else "базовое совпадение"
+
+    return ProbabilityResult(
+        accepted=True,
+        level=level,
+        label_ru=PROBABILITY_LABELS_RU[level],
+        score=score,
+        positive_signals=pos_signals,
+        negative_signals=neg_signals,
+        reason=reason,
+        match_level=match_level,
+    )
+
+
+def classify_book_listing(
+    title: str,
+    description: str = "",
+    *,
+    query_used: str = "",
+    is_book_category: bool = False,
+    allow_karolina_typo: bool = False,
+    require_title_match: bool = False,
+) -> tuple[bool, str, str]:
+    """Backward-compatible wrapper around `score_book_probability`."""
+    res = score_book_probability(
+        title=title,
+        description=description,
+        query_used=query_used,
+        is_book_category=is_book_category,
+        allow_karolina_typo=allow_karolina_typo,
+        require_title_match=require_title_match,
+    )
+    return res.accepted, res.match_level, res.reason

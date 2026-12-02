@@ -5,7 +5,7 @@ import time
 from abc import ABC, abstractmethod
 from typing import Optional
 
-from book_bot.book_spec import classify_book_listing
+from book_bot.book_spec import score_book_probability
 from book_bot.models import BookOffer, ScraperSiteReport
 from book_bot.services.currency import currency_converter
 
@@ -122,7 +122,7 @@ def build_classified_offer(
     allow_karolina_typo: bool = False,
     require_title_match: bool = False,
 ) -> Optional[BookOffer]:
-    accepted, match_level, reason = classify_book_listing(
+    prob = score_book_probability(
         title=title,
         description=description,
         query_used=query_used,
@@ -130,7 +130,7 @@ def build_classified_offer(
         allow_karolina_typo=allow_karolina_typo,
         require_title_match=require_title_match,
     )
-    if not accepted:
+    if not prob.accepted:
         return None
 
     amt = price_amount if price_amount is not None else parse_price_number(raw_price_text)
@@ -143,8 +143,8 @@ def build_classified_offer(
         region=region,
         url=url,
         external_id=str(external_id),
-        match_level=match_level,
-        match_reason=reason,
+        match_level=prob.match_level,
+        match_reason=prob.reason,
         item_price_original=amt,
         currency_original=curr,
         item_price_pln=pln_price,
@@ -154,6 +154,11 @@ def build_classified_offer(
         description=" ".join((description or "").split())[:250],
         query_used=query_used,
         published_at=published_at,
+        probability_level=prob.level,
+        probability_label_ru=prob.label_ru,
+        probability_score=prob.score,
+        positive_signals=list(prob.positive_signals),
+        negative_signals=list(prob.negative_signals),
     )
 
 

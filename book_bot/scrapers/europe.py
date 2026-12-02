@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import re
 from dataclasses import dataclass
 from urllib.parse import quote
@@ -31,53 +32,118 @@ class KleinanzeigenScraper(BaseBookScraper):
         )
         offers: list[BookOffer] = []
         any_200 = False
+        de_headers = {"Accept-Language": "de-DE,de;q=0.9,en;q=0.8"}
 
         for q, url in urls:
             self._record_url(url)
-            status, html, _ = await http_client.get_text(url, prefer_profile_order=(1, 0))
-            if status != 200 or not html or is_waf_challenge_page(html):
-                self._record_failure(f"HTTP {status} on {url}")
-                continue
-            any_200 = True
-
-            soup = BeautifulSoup(html, "lxml")
-            seen_hrefs: set[str] = set()
-            for idx, a in enumerate(soup.select("a.ellipsis[href*='/s-anzeige/'], h2 a[href*='/s-anzeige/'], a[href*='/s-anzeige/']")):
-                href = str(a.get("href") or "").strip()
-                norm_href = href.split("?")[0]
-                if not href or norm_href in seen_hrefs:
-                    continue
-                title = " ".join(a.get_text(" ").split())
-                if not title or title.isdigit():
-                    continue
-                seen_hrefs.add(norm_href)
-                card = a.find_parent("article") or a.find_parent("li") or a.find_parent("div") or a
-                ctx = " ".join(card.get_text(" ").split())
-                m = re.search(r"/(\d+)-\d+-\d+", href)
-                ext_id = m.group(1) if m else f"kl-{idx}"
-                p_el = card.select_one(".aditem-main--middle--price-shipping--price")
-                if p_el:
-                    price_val = parse_price_number(p_el.get_text(" ", strip=True))
-                else:
-                    pm = re.search(r"(\d[\d\s.,]*)\s*€", ctx)
-                    price_val = parse_price_number(pm.group(1)) if pm else None
-                full_url = href if href.startswith("http") else f"https://www.kleinanzeigen.de{href}"
-
-                off = build_classified_offer(
-                    title=title,
-                    description=ctx,
-                    source=self.source_name,
-                    region=self.region,
-                    url=full_url,
-                    external_id=ext_id,
-                    price_amount=price_val,
-                    currency="EUR",
-                    location="Германия",
-                    query_used=q,
-                    is_book_category=True,
+            status, html, _ = await http_client.get_text(
+                url,
+                headers=de_headers,
+                prefer_profile_order=(0, 1, 2),
+                use_jina_html_on_block=False,
+                timeout=22.0,
+            )
+            if status in (403, 429, 503):
+                await asyncio.sleep(3.0)
+                status, html, _ = await http_client.get_text(
+                    url,
+                    headers=de_headers,
+                    prefer_profile_order=(1, 2, 0),
+                    use_jina_html_on_block=False,
+                    use_cache=False,
+                    timeout=22.0,
                 )
-                if off:
-                    offers.append(off)
+
+            if status == 200 and html and not is_waf_challenge_page(html):
+                any_200 = True
+                soup = BeautifulSoup(html, "lxml")
+                seen_hrefs: set[str] = set()
+                for idx, a in enumerate(soup.select("a.ellipsis[href*='/s-anzeige/'], h2 a[href*='/s-anzeige/'], a[href*='/s-anzeige/']")):
+                    href = str(a.get("href") or "").strip()
+                    norm_href = href.split("?")[0]
+                    if not href or norm_href in seen_hrefs:
+                        continue
+                    title = " ".join(a.get_text(" ").split())
+                    if not title or title.isdigit():
+                        continue
+                    seen_hrefs.add(norm_href)
+                    card = a.find_parent("article") or a.find_parent("li") or a.find_parent("div") or a
+                    ctx = " ".join(card.get_text(" ").split())
+                    m = re.search(r"/(\d+)-\d+-\d+", href)
+                    ext_id = m.group(1) if m else f"kl-{idx}"
+                    p_el = card.select_one(".aditem-main--middle--price-shipping--price")
+                    if p_el:
+                        price_val = parse_price_number(p_el.get_text(" ", strip=True))
+                    else:
+                        pm = re.search(r"(\d[\d\s.,]*)\s*€", ctx)
+                        price_val = parse_price_number(pm.group(1)) if pm else None
+                    full_url = href if href.startswith("http") else f"https://www.kleinanzeigen.de{href}"
+
+                    off = build_classified_offer(
+                        title=title,
+                        description=ctx,
+                        source=self.source_name,
+                        region=self.region,
+                        url=full_url,
+                        external_id=ext_id,
+                        price_amount=price_val,
+                        currency="EUR",
+                        location="Германия",
+                        query_used=q,
+                        is_book_category=True,
+                    )
+                    if off:
+                        offers.append(off)
+                continue
+
+            # Fallback to r.jina.ai Markdown output if direct HTML is blocked (403/429)
+            edge_url = f"https://r.jina.ai/{url}"
+            e_st, md_text, _ = await http_client.get_text(
+                edge_url,
+                use_cf_worker_on_block=False,
+                use_jina_html_on_block=False,
+                timeout=22.0,
+            )
+            if (
+                e_st == 200
+                and md_text
+                and "kleinanzeigen" in md_text.lower()
+                and not is_waf_challenge_page(md_text)
+                and "error 403" not in md_text[:1500].lower()
+            ):
+                any_200 = True
+                seen_urls: set[str] = set()
+                pat = re.compile(
+                    r"\[([^\]]{3,180})\]\((https://www\.kleinanzeigen\.de/s-anzeige/[^\s)\"]+)"
+                )
+                for idx, m in enumerate(pat.finditer(md_text)):
+                    title = " ".join(m.group(1).split())
+                    full_url = m.group(2).split("?")[0]
+                    if not title or full_url in seen_urls or title.startswith("!"):
+                        continue
+                    seen_urls.add(full_url)
+                    idm = re.search(r"/(\d+)-\d+-\d+", full_url)
+                    ext_id = idm.group(1) if idm else f"kl-md-{idx}"
+                    snippet = md_text[max(0, m.start() - 60): min(len(md_text), m.end() + 180)]
+                    pm = re.search(r"(\d[\d\s.,]*)\s*€", snippet)
+                    price_val = parse_price_number(pm.group(1)) if pm else None
+                    off = build_classified_offer(
+                        title=title,
+                        description=snippet,
+                        source=self.source_name,
+                        region=self.region,
+                        url=full_url,
+                        external_id=ext_id,
+                        price_amount=price_val,
+                        currency="EUR",
+                        location="Германия",
+                        query_used=q,
+                        is_book_category=True,
+                    )
+                    if off:
+                        offers.append(off)
+            else:
+                self._record_failure(f"HTTP {status} on {url}")
 
         if any_200:
             self.last_error = None
@@ -163,7 +229,7 @@ class EbayBooksScraper(BaseBookScraper):
 class AbeBooksGroupScraper(BaseBookScraper):
     """Parameterized scraper for AbeBooks.com and ZVAB.com sorted by Most Recently Listed (`sortby=17`)."""
 
-    interval_minutes = 15
+    interval_minutes = 5
 
     def __init__(self, domain: str, region: str, default_currency: str) -> None:
         super().__init__()
@@ -419,7 +485,7 @@ EU_GENERIC_BOARD_CONFIGS: tuple[GenericBoardConfig, ...] = (
         ),
         link_pattern=r"/kniha/",
         default_currency="CZK",
-        interval_minutes=15,
+        interval_minutes=5,
         is_book_category=True,
         require_title_match=True,
     ),
@@ -432,7 +498,7 @@ EU_GENERIC_BOARD_CONFIGS: tuple[GenericBoardConfig, ...] = (
         ),
         link_pattern=r"/inzerat/\d+/",
         default_currency="CZK",
-        interval_minutes=15,
+        interval_minutes=5,
         is_book_category=True,
     ),
     GenericBoardConfig(
@@ -440,12 +506,12 @@ EU_GENERIC_BOARD_CONFIGS: tuple[GenericBoardConfig, ...] = (
         region="EU (AT)",
         base_url="https://www.willhaben.at",
         search_urls=(
-            ("Коралина", f"https://www.willhaben.at/iad/kaufen-und-verkaufen/marktplatz?keyword={quote('Коралина')}"),
-            ("Koralina", "https://www.willhaben.at/iad/kaufen-und-verkaufen/marktplatz?keyword=Koralina"),
+            ("Коралина", f"https://www.willhaben.at/iad/kaufen-und-verkaufen/marktplatz?keyword={quote('Коралина')}&sort=1"),
+            ("Koralina", "https://www.willhaben.at/iad/kaufen-und-verkaufen/marktplatz?keyword=Koralina&sort=1"),
         ),
         link_pattern=r"/iad/kaufen-und-verkaufen/d/",
         default_currency="EUR",
-        interval_minutes=15,
+        interval_minutes=5,
     ),
     GenericBoardConfig(
         source_name="ricardo.ch",
@@ -456,18 +522,18 @@ EU_GENERIC_BOARD_CONFIGS: tuple[GenericBoardConfig, ...] = (
         ),
         link_pattern=r"/de/a/.*-\d+/?$",
         default_currency="CHF",
-        interval_minutes=15,
+        interval_minutes=5,
     ),
     GenericBoardConfig(
         source_name="marktplaats.nl",
         region="EU (NL)",
         base_url="https://www.marktplaats.nl",
         search_urls=(
-            ("Коралина", f"https://www.marktplaats.nl/q/{quote('Коралина')}/"),
+            ("Коралина", f"https://www.marktplaats.nl/q/{quote('Коралина')}/?sortBy=SORT_INDEX&sortOrder=DECREASING"),
         ),
         link_pattern=r"/v/.+/m\d+|/v/.+/a\d+",
         default_currency="EUR",
-        interval_minutes=15,
+        interval_minutes=5,
     ),
     GenericBoardConfig(
         source_name="tradera.com",
@@ -478,7 +544,7 @@ EU_GENERIC_BOARD_CONFIGS: tuple[GenericBoardConfig, ...] = (
         ),
         link_pattern=r"/item/\d+/\d+/",
         default_currency="SEK",
-        interval_minutes=15,
+        interval_minutes=5,
     ),
     GenericBoardConfig(
         source_name="medimops.de",

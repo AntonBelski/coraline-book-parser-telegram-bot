@@ -173,8 +173,8 @@ async def run_daemon(
         nonlocal any_scan_failed, tick_counter
         if not is_initial and deadline_mono is not None:
             remaining_sec = deadline_mono - loop.time()
-            # Ensure enough margin so a pass never runs past the 3-hour window
-            if remaining_sec < 150:
+            # Ensure enough margin so a pass never runs past the workflow deadline
+            if remaining_sec < 90:
                 logger.info(
                     "Skipping pass because only %.0fs remain before clean shutdown.",
                     max(0.0, remaining_sec),
@@ -195,6 +195,9 @@ async def run_daemon(
                 await _sync_db_locked()
         except asyncio.CancelledError:
             logger.info("Scheduled scan pass cancelled cleanly during shutdown.")
+        except Exception as exc:
+            logger.exception("Scheduled scan pass crashed unexpectedly: %s", exc)
+            any_scan_failed = True
 
     scheduler = AsyncIOScheduler()
     scheduler.add_job(

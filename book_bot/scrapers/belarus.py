@@ -150,14 +150,14 @@ class AyByScraper(BaseBookScraper):
 
 
 class OnlinerBaraholkaScraper(BaseBookScraper):
-    """Onliner.by forum flea market (baraholka.onliner.by)."""
+    """Onliner.by forum flea market (baraholka.onliner.by) sorted by newest."""
 
     source_name = "baraholka.onliner.by"
     region = "BY"
-    interval_minutes = 15
+    interval_minutes = 5
 
     async def fetch_offers(self) -> list[BookOffer]:
-        url = f"https://baraholka.onliner.by/search.php?q={quote('Коралина')}"
+        url = f"https://baraholka.onliner.by/search.php?q={quote('Коралина')}&by=date&sort=desc"
         self._record_url(url)
         status, html, _ = await http_client.get_text(url)
         if status != 200 or not html or is_waf_challenge_page(html):

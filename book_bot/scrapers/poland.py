@@ -89,7 +89,7 @@ class AllegroApiBooksScraper(BaseBookScraper):
 
     source_name = "allegro.pl"
     region = "PL"
-    interval_minutes = 15
+    interval_minutes = 5
 
     def __init__(self) -> None:
         super().__init__()

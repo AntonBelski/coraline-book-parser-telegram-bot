@@ -11,7 +11,13 @@ from aiogram import Bot
 from aiogram.exceptions import TelegramRetryAfter
 
 from book_bot.db import Database
-from book_bot.models import BookOffer, ScraperSiteReport, format_source_label, sanitize_url_for_telegram
+from book_bot.models import (
+    BookOffer,
+    ScraperSiteReport,
+    format_logged_url_with_web_link,
+    format_source_label,
+    sanitize_url_for_telegram,
+)
 from book_bot.scrapers.base import BaseBookScraper
 from book_bot.scrapers.belarus import AyByScraper, KufarScraper, OnlinerBaraholkaScraper
 from book_bot.scrapers.europe import (
@@ -35,10 +41,18 @@ from book_bot.scrapers.russia import (
 )
 from book_bot.scrapers.vinted_group import VintedBooksScraper
 from book_bot.services.currency import currency_converter
+from book_bot.services.detail_fetcher import enrich_offer_with_detail
 from book_bot.services.http_client import http_client
 
 logger = logging.getLogger(__name__)
 
+
+PROBABILITY_BADGES: dict[str, str] = {
+    "VERY_HIGH": "🔴 ОЧЕНЬ ВЫСОКАЯ",
+    "HIGH": "🟠 ВЫСОКАЯ",
+    "MEDIUM": "🟡 СРЕДНЯЯ",
+    "LOW": "⚪ НИЗКАЯ",
+}
 
 MATCH_BADGES: dict[str, str] = {
     "EXACT_ISBN": "🎯 ТОЧНЫЙ ISBN",
@@ -84,6 +98,8 @@ class WorkflowSessionStats:
                     "succeeded": 0,
                     "failed": 0,
                     "offers_found": 0,
+                    "new_books_found": 0,
+                    "last_error": "",
                 },
             )
             entry["attempts"] = int(entry["attempts"]) + 1
@@ -91,7 +107,10 @@ class WorkflowSessionStats:
                 entry["succeeded"] = int(entry["succeeded"]) + 1
             else:
                 entry["failed"] = int(entry["failed"]) + 1
+                if rep.error_message:
+                    entry["last_error"] = rep.error_message
             entry["offers_found"] = int(entry["offers_found"]) + len(rep.offers)
+            entry["new_books_found"] = int(entry["new_books_found"]) + int(rep.new_offers_count)
 
     def get_site_rows(self) -> list[dict[str, object]]:
         rows: list[dict[str, object]] = []
@@ -109,6 +128,8 @@ class WorkflowSessionStats:
                     "failed": int(s["failed"]),
                     "success_rate": rate,
                     "offers_found": int(s["offers_found"]),
+                    "new_books_found": int(s["new_books_found"]),
+                    "last_error": str(s["last_error"]),
                 }
             )
         rows.sort(key=lambda r: (-float(r["success_rate"]), -int(r["attempts"]), str(r["site"])))
@@ -122,20 +143,25 @@ class WorkflowSessionStats:
             if self.total_site_attempts
             else 0.0
         )
+        rows = self.get_site_rows()
+        ok_sites = [f"{r['site']} (books={r['offers_found']}, new={r['new_books_found']})" for r in rows if int(r["succeeded"]) > 0]
+        err_sites = [f"{r['site']} ({r['failed']}/{r['attempts']} err: {r['last_error'] or 'failed'})" for r in rows if int(r["failed"]) > 0]
         lines: list[str] = [
             "=" * 92,
-            f"📊 3-HOUR WORKFLOW SUMMARY ({window_lbl}, base tick {self.base_interval_minutes} min)",
+            f"📊 WORKFLOW SESSION SUMMARY ({window_lbl}, base tick {self.base_interval_minutes} min)",
             "=" * 92,
             f"OVERALL PASSES        : {self.passed_passes}/{self.total_passes} passed ({pass_rate:.1f}%)",
             f"ALL SITES COMBINED    : {self.total_site_succeeded}/{self.total_site_attempts} attempts succeeded ({attempt_rate:.1f}%)",
+            f"READABLE SITES        : {len(ok_sites)}/{len(rows)} ({', '.join(str(r['site']) for r in rows if int(r['succeeded']) > 0) or 'нет'})",
+            f"SITES WITH ERRORS     : {len(err_sites)} ({', '.join(str(r['site']) for r in rows if int(r['failed']) > 0) or 'нет'})",
             "",
             "PER-SITE ATTEMPTS SUMMARY:",
         ]
-        for idx, r in enumerate(self.get_site_rows(), start=1):
+        for idx, r in enumerate(rows, start=1):
             lines.append(
                 f"  {idx:2d}) {str(r['site']):<22} [{str(r['region']):<12} | {int(r['interval']):>2d}m] : "
                 f"{int(r['succeeded']):2d}/{int(r['attempts']):<2d} succeeded ({float(r['success_rate']):5.1f}%) "
-                f"| offers={int(r['offers_found'])}"
+                f"| offers={int(r['offers_found'])} | new={int(r['new_books_found'])}"
             )
         lines.append("=" * 92)
         return "\n".join(lines)
@@ -153,13 +179,13 @@ class WorkflowSessionStats:
             f"- **Passes without errors:** {self.passed_passes}/{self.total_passes} ({pass_rate:.1f}%)",
             f"- **All site attempts combined:** {self.total_site_succeeded}/{self.total_site_attempts} ({attempt_rate:.1f}%)",
             "",
-            "| Site | Region | Cadence | Succeeded / Attempts | Success Rate | Offers Seen |",
-            "| --- | --- | ---: | ---: | ---: | ---: |",
+            "| Site | Region | Cadence | Succeeded / Attempts | Success Rate | Offers Seen | New Books |",
+            "| --- | --- | ---: | ---: | ---: | ---: | ---: |",
         ]
         for r in self.get_site_rows():
             lines.append(
                 f"| `{r['site']}` | {r['region']} | {r['interval']}m | "
-                f"{r['succeeded']}/{r['attempts']} | {float(r['success_rate']):.1f}% | {r['offers_found']} |"
+                f"{r['succeeded']}/{r['attempts']} | {float(r['success_rate']):.1f}% | {r['offers_found']} | {r['new_books_found']} |"
             )
         return "\n".join(lines) + "\n"
 
@@ -274,6 +300,45 @@ class CoralineMonitorService:
         )
         reports = list(await asyncio.gather(*(sc.scrape_with_report() for sc in due)))
 
+        seen_keys = await self.db.get_seen_keys()
+        detail_sem = asyncio.Semaphore(4)
+
+        async def _enrich_bounded(off: BookOffer) -> tuple[BookOffer, bool]:
+            async with detail_sem:
+                return await enrich_offer_with_detail(off)
+
+        # Enrich only newly spotted listing IDs (cached IDs skip detail fetches)
+        new_tasks: list[tuple[ScraperSiteReport, list[BookOffer], asyncio.Task[list[tuple[BookOffer, bool]]]]] = []
+        for rep in reports:
+            if rep.skipped or not rep.offers:
+                continue
+            cached_list: list[BookOffer] = []
+            fresh_list: list[BookOffer] = []
+            for off in rep.offers:
+                if (off.source, off.external_id) in seen_keys:
+                    cached_list.append(off)
+                else:
+                    fresh_list.append(off)
+            rep.cached_offers_count = len(cached_list)
+            if fresh_list:
+                async def _run_batch(items: list[BookOffer]) -> list[tuple[BookOffer, bool]]:
+                    return list(await asyncio.gather(*(_enrich_bounded(it) for it in items)))
+
+                new_tasks.append((rep, cached_list, asyncio.create_task(_run_batch(fresh_list))))
+            else:
+                rep.new_offers_count = 0
+
+        for rep, cached_list, task in new_tasks:
+            results = await task
+            kept_new: list[BookOffer] = []
+            for enriched_off, accepted in results:
+                if accepted:
+                    kept_new.append(enriched_off)
+                else:
+                    await self.db.mark_rejected_seen(enriched_off, enriched_off.match_reason)
+            rep.new_offers_count = len(kept_new)
+            rep.offers = cached_list + kept_new
+
         all_offers: list[BookOffer] = []
         for rep in reports:
             if not rep.skipped:
@@ -309,6 +374,11 @@ class CoralineMonitorService:
     async def _send_offer_alert(self, chat_id: int, offer: BookOffer) -> bool:
         if not self.bot:
             return False
+        prob_badge = PROBABILITY_BADGES.get(offer.probability_level, "⚪ НИЗКАЯ")
+        first_line = (
+            f"{prob_badge} — <b>Вероятность: {html.escape(offer.probability_label_ru)} "
+            f"({offer.probability_score}/100)</b>"
+        )
         badge = MATCH_BADGES.get(offer.match_level, "📖 НАХОДКА")
         src_lbl = html.escape(format_source_label(offer.source))
         safe_url = sanitize_url_for_telegram(offer.url)
@@ -322,14 +392,29 @@ class CoralineMonitorService:
                 f"\n📉 <b>Цена снижена:</b> {offer.previous_price_pln:.2f} → {offer.item_price_pln:.2f} PLN"
             )
 
+        signals_lines: list[str] = []
+        if offer.positive_signals:
+            signals_lines.append(f"✅ Совпадения: {html.escape(', '.join(offer.positive_signals[:5]))}")
+        if offer.negative_signals:
+            signals_lines.append(f"⚠️ Риски: {html.escape(', '.join(offer.negative_signals[:4]))}")
+        if offer.detail_snippet:
+            signals_lines.append(f"📝 Детали: <i>{html.escape(offer.detail_snippet[:240])}</i>")
+        elif offer.detail_fetch_failed:
+            signals_lines.append(
+                "⚠️ <i>Страница объявления не загрузилась после повтора — показаны базовые данные выдачи.</i>"
+            )
+        extra_block = ("\n" + "\n".join(signals_lines)) if signals_lines else ""
+
         msg = (
+            f"{first_line}\n"
             f"<b>{badge}</b>\n\n"
             f"📚 <b>{html.escape(offer.title)}</b>\n"
             f"🌐 Площадка: <b>{src_lbl}</b> ({html.escape(offer.region)})\n"
             f"💰 Цена: <b>{html.escape(offer.formatted_price)}</b>{price_drop_note}\n"
             f"📍 Локация: {html.escape(offer.location or offer.region)}\n"
             f"🔍 По запросу: <code>{html.escape(offer.query_used or '-')}</code>\n"
-            f"🧩 Причина: {html.escape(offer.match_reason)}\n"
+            f"🧩 Оценка: {html.escape(offer.match_reason)}"
+            f"{extra_block}\n"
             f"🔗 <a href=\"{safe_url}\">Открыть объявление</a>"
         )
         for attempt in range(3):
@@ -380,25 +465,28 @@ class CoralineMonitorService:
         ]
 
         if succeeded:
-            lines.append("SUCCEEDED SITES:")
+            lines.append("SUCCEEDED SITES & SCRAPED QUERY URLS:")
             for r in succeeded:
                 lines.append(
                     f"  [OK]     {r.source:<22} ({r.region:<12}, {r.interval_minutes:>2d}m) "
-                    f"| offers={len(r.offers):<3} | {r.duration_sec:.1f}s"
+                    f"| found={len(r.offers):<3} (new={r.new_offers_count}, cached={r.cached_offers_count}) "
+                    f"| {r.duration_sec:.1f}s"
                 )
+                for u in r.urls_scraped:
+                    lines.append(f"             ↳ {format_logged_url_with_web_link(u)}")
                 for off in r.offers:
                     lines.append(f"             • {off.format_log_item_line()}")
 
         if failed:
             lines.append("")
-            lines.append("FAILED SITES:")
+            lines.append("FAILED SITES & SCRAPED QUERY URLS:")
             for r in failed:
                 lines.append(
                     f"  [FAILED] {r.source:<22} ({r.region:<12}, {r.interval_minutes:>2d}m) "
                     f"| err={r.error_message or 'unknown'} | {r.duration_sec:.1f}s"
                 )
                 for u in r.urls_scraped:
-                    lines.append(f"             ↳ {u}")
+                    lines.append(f"             ↳ {format_logged_url_with_web_link(u)}")
 
         if skipped:
             lines.append("")
@@ -406,6 +494,19 @@ class CoralineMonitorService:
             for r in skipped:
                 lines.append(f"  [SKIP]   {r.source:<22} | {r.skip_reason}")
 
+        lines.append("")
+        lines.append(
+            "ИТОГО ЗА ПРОГОН — ПРОЧИТАНЫ ({}): {}".format(
+                len(succeeded),
+                ", ".join(f"{r.source} ({len(r.offers)})" for r in succeeded) or "нет",
+            )
+        )
+        lines.append(
+            "ИТОГО ЗА ПРОГОН — ОШИБКИ ({}): {}".format(
+                len(failed),
+                ", ".join(f"{r.source} [{r.error_message or 'err'}]" for r in failed) or "нет",
+            )
+        )
         lines.append("=" * 92)
         summary_text = "\n".join(lines)
         print(summary_text, flush=True)

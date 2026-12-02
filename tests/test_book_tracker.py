@@ -3,9 +3,10 @@ from __future__ import annotations
 import json
 import pytest
 
-from book_bot.book_spec import classify_book_listing, has_target_isbn
+from book_bot.book_spec import classify_book_listing, has_target_isbn, score_book_probability
 from book_bot.db import Database
 from book_bot.models import BookOffer, ScraperSiteReport
+from book_bot.services import detail_fetcher
 from book_bot.services.monitor import CoralineMonitorService, WorkflowSessionStats
 
 
@@ -78,13 +79,13 @@ def test_cadence_selection(tmp_path) -> None:
     tick9 = {s.source_name for s in svc.select_due_scrapers(tick_index=9, base_interval_minutes=5)}
     tick12 = {s.source_name for s in svc.select_due_scrapers(tick_index=12, base_interval_minutes=5)}
 
-    assert "kufar.by" in tick1 and "olx.pl" in tick1 and "vinted.pl" in tick1
-    assert "abebooks.com" not in tick1
-    assert "abebooks.com" in tick3 and "sena.lt" in tick3
+    assert {"kufar.by", "olx.pl", "vinted.pl", "abebooks.com", "ruslania.com", "willhaben.at"}.issubset(tick1)
+    assert "sena.lt" not in tick1
+    assert "sena.lt" in tick3
     assert "booklooker.de" not in tick3
     assert "booklooker.de" in tick9
-    assert "ruslania.com" not in tick9
-    assert "ruslania.com" in tick12
+    assert "knizkindom.pl" not in tick9
+    assert "knizkindom.pl" in tick12
     assert len(tick0) == len(svc.scrapers)
 
 
@@ -111,7 +112,7 @@ async def test_db_deduplication_and_price_drop(tmp_path) -> None:
     await db.mark_offer_notified(111, offer)
     assert await db.should_notify_offer(111, offer) is False
 
-    # Price drop >= 1 PLN triggers re-notification
+    # Strict per-site ID cache: already processed external_id is NOT re-sent on subsequent passes
     cheaper = BookOffer(
         title="Нил Гейман - Коралина",
         source="ay.by",
@@ -124,7 +125,7 @@ async def test_db_deduplication_and_price_drop(tmp_path) -> None:
         currency_original="BYN",
         item_price_pln=9.84,
     )
-    assert await db.should_notify_offer(111, cheaper) is True
+    assert await db.should_notify_offer(111, cheaper) is False
 
 
 def test_workflow_session_stats_summary() -> None:
@@ -150,3 +151,106 @@ def test_workflow_session_stats_summary() -> None:
     assert "ay.by" in txt and "1/2" in txt
     assert "alib.ru" not in txt  # skipped sites excluded from attempt count
     assert "| `kufar.by` |" in md
+
+
+def test_probability_scoring_levels_and_toy_rejection() -> None:
+    p_very_high = score_book_probability("Коралина", "ISBN 978-5-17-059627-0 АСТ Астрель 2009 мягкая обложка")
+    assert p_very_high.accepted and p_very_high.level == "VERY_HIGH" and p_very_high.score >= 75
+
+    p_high = score_book_probability("Коралина Нил Гейман", "2010 Астрель 192 стр. мягкая обложка")
+    assert p_high.accepted and p_high.level == "HIGH" and 45 <= p_high.score < 75
+
+    p_med = score_book_probability("Коралина Нил Гейман", "Б/у книга в хорошем состоянии", is_book_category=True)
+    assert p_med.accepted and p_med.level == "MEDIUM" and 20 <= p_med.score < 45
+
+    p_low = score_book_probability("Каролина", "состояние хорошее", is_book_category=True, allow_karolina_typo=True)
+    assert p_low.accepted and p_low.level == "LOW" and p_low.score < 20
+
+    # Plush toy & foreign ISBN rejected
+    p_toy = score_book_probability("Каролина в стране кошмаров", "Тип: Игрушки. Высота 20 см", is_book_category=True)
+    assert not p_toy.accepted
+    p_other_isbn = score_book_probability("Коралина Нил Гейман", "ISBN 978-5-17-123456-7 АСТ")
+    assert not p_other_isbn.accepted
+
+
+@pytest.mark.asyncio
+async def test_per_site_cache_and_rejected_items(tmp_path) -> None:
+    db = Database(tmp_path / "test.db")
+    await db.init()
+    await db.ensure_subscriber(222)
+
+    off1 = BookOffer(
+        title="Коралина Нил Гейман",
+        source="kufar.by",
+        region="BY",
+        url="https://kufar.by/item/1",
+        external_id="1",
+        match_level="CANDIDATE",
+        match_reason="test",
+    )
+    off2_other_site_same_id = BookOffer(
+        title="Коралина Нил Гейман",
+        source="olx.pl",
+        region="PL",
+        url="https://olx.pl/item/1",
+        external_id="1",
+        match_level="CANDIDATE",
+        match_reason="test",
+    )
+    rejected = BookOffer(
+        title="Игрушка Коралина 20 см",
+        source="kufar.by",
+        region="BY",
+        url="https://kufar.by/item/999",
+        external_id="999",
+        match_level="CANDIDATE",
+        match_reason="test",
+    )
+
+    await db.upsert_offer(off1)
+    await db.mark_offer_notified(222, off1)
+    await db.mark_rejected_seen(rejected, "rejected as toy")
+
+    seen = await db.get_seen_keys()
+    assert ("kufar.by", "1") in seen
+    assert ("kufar.by", "999") in seen
+    assert await db.should_notify_offer(222, off1) is False
+    assert await db.should_notify_offer(222, off2_other_site_same_id) is True
+    assert await db.should_notify_offer(222, rejected) is False
+
+    recent = await db.get_recent_seen_offers()
+    assert all(r["url"] != "https://kufar.by/item/999" for r in recent)
+    assert any(r["url"] == "https://kufar.by/item/1" for r in recent)
+
+
+@pytest.mark.asyncio
+async def test_detail_fetcher_fallback_on_failure(monkeypatch: pytest.MonkeyPatch) -> None:
+    async def fake_get_text(*args, **kwargs):
+        return 503, "", {}
+
+    async def fake_get_json(*args, **kwargs):
+        return 503, None
+
+    async def fast_sleep(_sec: float) -> None:
+        return None
+
+    monkeypatch.setattr(detail_fetcher.http_client, "get_text", fake_get_text)
+    monkeypatch.setattr(detail_fetcher.http_client, "get_json", fake_get_json)
+    monkeypatch.setattr(detail_fetcher.asyncio, "sleep", fast_sleep)
+
+    off = BookOffer(
+        title="Коралина Нил Гейман",
+        source="ay.by",
+        region="BY",
+        url="https://ay.by/lot/123.html",
+        external_id="123",
+        match_level="CANDIDATE",
+        match_reason="base",
+        probability_level="MEDIUM",
+        probability_label_ru="СРЕДНЯЯ",
+        probability_score=25,
+    )
+    enriched, accepted = await detail_fetcher.enrich_offer_with_detail(off)
+    assert accepted is True
+    assert enriched.detail_fetch_failed is True
+    assert enriched.detail_enriched is False
