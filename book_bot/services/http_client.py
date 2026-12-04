@@ -34,6 +34,16 @@ BROWSER_PROFILES: tuple[tuple[str, str], ...] = (
 )
 
 
+def _decode_response_text(raw: bytes, headers: dict[str, str], fallback_text: str) -> str:
+    """Decode windows-1251 responses accurately when Content-Type or meta charset specifies it."""
+    if raw:
+        ctype = (headers.get("content-type") or "").lower()
+        head = raw[:2048].lower()
+        if "windows-1251" in ctype or "cp1251" in ctype or b"windows-1251" in head or b"cp1251" in head:
+            return raw.decode("windows-1251", errors="replace")
+    return fallback_text
+
+
 class AntiBlockHttpClient:
     """
     HTTP client adapted from `lego-cheapest-sets-parser-telegram-bot`:
@@ -376,7 +386,8 @@ class AntiBlockHttpClient:
                         resp = await session.get(url, headers=req_hdrs, allow_redirects=True)
                         hdrs = {k.lower(): v for k, v in resp.headers.items()}
                         if resp.status_code not in (403, 405) or pos == len(prefer_profile_order) - 1:
-                            return resp.status_code, resp.text, hdrs
+                            decoded = _decode_response_text(resp.content or b"", hdrs, resp.text)
+                            return resp.status_code, decoded, hdrs
                 except asyncio.CancelledError:
                     raise
                 except Exception as exc:
@@ -386,7 +397,8 @@ class AntiBlockHttpClient:
             async with httpx.AsyncClient(proxy=proxy, timeout=timeout, follow_redirects=True) as client:
                 resp = await client.get(url, headers=headers)
                 hdrs = {k.lower(): v for k, v in resp.headers.items()}
-                return resp.status_code, resp.text, hdrs
+                decoded = _decode_response_text(resp.content or b"", hdrs, resp.text)
+                return resp.status_code, decoded, hdrs
         except Exception as exc:
             logger.warning("HTTP request failed for %s: %s", url, exc)
             return 0, "", {}

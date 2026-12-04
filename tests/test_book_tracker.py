@@ -77,15 +77,13 @@ def test_cadence_selection(tmp_path) -> None:
     tick1 = {s.source_name for s in svc.select_due_scrapers(tick_index=1, base_interval_minutes=5)}
     tick6 = {s.source_name for s in svc.select_due_scrapers(tick_index=6, base_interval_minutes=5)}
     tick288 = {s.source_name for s in svc.select_due_scrapers(tick_index=288, base_interval_minutes=5)}
-    tick2016 = {s.source_name for s in svc.select_due_scrapers(tick_index=2016, base_interval_minutes=5)}
 
     assert {"kufar.by", "olx.pl", "vinted.pl", "abebooks.com", "ruslania.com", "willhaben.at", "ss.com"}.issubset(tick1)
     assert "avito.ru" not in tick1
     assert "avito.ru" in tick6 and "medimops.de" in tick6
     assert "knizkindom.pl" not in tick6
-    assert {"alib.ru", "meshok.net", "knizkindom.pl"}.issubset(tick288)
-    assert "booklooker.de" not in tick288
-    assert {"aukro.cz", "sena.lt", "booklooker.de"}.issubset(tick2016)
+    assert "booklooker.de" not in tick6
+    assert {"alib.ru", "meshok.net", "knizkindom.pl", "aukro.cz", "sena.lt", "booklooker.de"}.issubset(tick288)
     assert len(tick0) == len(svc.scrapers)
 
 
@@ -649,7 +647,7 @@ async def test_persistent_schedule_proxy_isolation_and_avito_filters(
     from book_bot.config import settings
     from book_bot.services.http_client import AntiBlockHttpClient
 
-    # 1. Persistent scheduling across restarts (30m Avito, 1d RU/PL, 7d EU)
+    # 1. Persistent scheduling across restarts (30m Avito, 1d RU/EU proxy sites)
     db = Database(tmp_path / "sched.db")
     await db.init()
     svc = CoralineMonitorService(db=db, bot=None)
@@ -658,27 +656,22 @@ async def test_persistent_schedule_proxy_isolation_and_avito_filters(
     all_names = [s.source_name for s in svc.scrapers]
     await db.mark_sites_attempted(all_names, attempted_at=t0)
 
-    # +10m: 5m sites due; 30m/1d/7d skipped
+    # +10m: 5m sites due; 30m/1d skipped
     due_10m = {s.source_name for s in await svc.select_due_scrapers_persistent(base_interval_minutes=5, now_utc=t0 + timedelta(minutes=10))}
     assert "kufar.by" in due_10m and "olx.pl" in due_10m
     assert "avito.ru" not in due_10m
     assert "alib.ru" not in due_10m and "knizkindom.pl" not in due_10m
     assert "aukro.cz" not in due_10m and "booklooker.de" not in due_10m
 
-    # +30m: Avito due; 1d/7d still skipped
+    # +30m: Avito due; 1d sites still skipped
     due_30m = {s.source_name for s in await svc.select_due_scrapers_persistent(base_interval_minutes=5, now_utc=t0 + timedelta(minutes=30))}
     assert "avito.ru" in due_30m
     assert "alib.ru" not in due_30m
     assert "booklooker.de" not in due_30m
 
-    # +24h: alib.ru, meshok.net, knizkindom.pl due; 7d still skipped
+    # +24h: all 6 proxy sites (alib.ru, meshok.net, knizkindom.pl, aukro.cz, sena.lt, booklooker.de) due
     due_1d = {s.source_name for s in await svc.select_due_scrapers_persistent(base_interval_minutes=5, now_utc=t0 + timedelta(hours=24))}
-    assert {"alib.ru", "meshok.net", "knizkindom.pl"}.issubset(due_1d)
-    assert "aukro.cz" not in due_1d and "sena.lt" not in due_1d
-
-    # +7d: aukro.cz, sena.lt, booklooker.de due
-    due_7d = {s.source_name for s in await svc.select_due_scrapers_persistent(base_interval_minutes=5, now_utc=t0 + timedelta(days=7))}
-    assert {"aukro.cz", "sena.lt", "booklooker.de"}.issubset(due_7d)
+    assert {"alib.ru", "meshok.net", "knizkindom.pl", "aukro.cz", "sena.lt", "booklooker.de"}.issubset(due_1d)
 
     # 2. Strict proxy isolation: direct sites get None even when proxies are configured
     client = AntiBlockHttpClient()
@@ -700,3 +693,63 @@ async def test_persistent_schedule_proxy_isolation_and_avito_filters(
     # 4. Single-'л' Крис Риддел rejected
     res = score_book_probability("Нил Гейман Коралина", "иллюстрации Крис Риддел", is_book_category=True)
     assert not res.accepted and "риддел" in res.reason
+
+
+def test_real_2009_avito_listing_8485741245_scored_very_high() -> None:
+    title = 'Книга "Коралина" Нил Гейман'
+    description = (
+        "Вид книги: Художественная литература; Состояние: Б/у; Жанр: Фэнтези; Автор: Гейман Нил\n"
+        "Отпpавка cдэк и 5рost ❗️\n"
+        "🕸️ Редкое изданиe «Кoрaлинa» (Аcтрель, 2009) + Подapки 🎁\n"
+        "Bнимaнию кoллeкционеров и пoклонников Bceленной Hилa Гейманa прeдcтавляю тo caмoе paритетнoe "
+        "изданиe повeсти «Корaлина» 2009 года c oригинaльнoй oбложкoй из кукольного мультфильма Гeнpи Cелика 🕷️\n"
+        "Книга была выпущeнa oграниченным тиражом всего 7 500 экземпляров.\n"
+        "Вместе с редкой книгой вы получите классные подарки в комплекте: "
+        "• Милый мягкий брелок с привидением 👻 "
+        "• Ароматическая свеча от бренда Smоwuki (нет спичек в наборе) 🎃\n"
+        "📖 Характеристики и уникальность книги: "
+        "• Издательство: Астрель / АСТ, 2009 год. "
+        "• Обложка: Мягкая, со знаменитым киноартом (кукла Коралина). "
+        "• Внутри: Редкие оригинальные иллюстрации Дэйва Маккина 🖤 "
+        "(не Крис Ридделл, который печатается сейчас везде!). "
+        "• Тираж: Всего 7 500 экз."
+    )
+    res = score_book_probability(title, description, query_used="Коралина", is_book_category=True)
+    assert res.accepted is True
+    assert res.level == "VERY_HIGH"
+    assert res.score == 95
+    assert res.negative_signals == []
+
+    # Real toys, DVDs, and Riddell editions remain strictly rejected
+    assert not score_book_probability("Коралина", "Кукла ручной работы 25 см", is_book_category=True).accepted
+    assert not score_book_probability("Коралина", "Коралина DVD мультфильм").accepted
+    assert not score_book_probability("Коралина Нил Гейман", "иллюстрации Крис Риддел", is_book_category=True).accepted
+    assert not score_book_probability("Каролина в стране кошмаров", "Тип: Игрушки", is_book_category=True).accepted
+
+
+@pytest.mark.asyncio
+async def test_cp1251_decode_and_alib_ru_cp1251_query(monkeypatch: pytest.MonkeyPatch) -> None:
+    from book_bot.scrapers.russia import AlibRuScraper
+    from book_bot.services.http_client import _decode_response_text
+
+    sample_cp1251 = (
+        '<html><head><meta http-equiv="Content-Type" content="text/html; charset=windows-1251"></head>'
+        "<body><p>Гейман Нил. Коралина. АСТ 2009г. мягкая обложка. "
+        '<a href="find3.php4?id=1">Цена: 900 руб.</a></p></body></html>'
+    ).encode("cp1251")
+    decoded = _decode_response_text(sample_cp1251, {"content-type": "text/html"}, "")
+    assert "Коралина" in decoded and "Цена: 900 руб." in decoded
+
+    captured_urls: list[str] = []
+
+    async def fake_get_text(url: str, **kwargs):
+        captured_urls.append(url)
+        return 200, decoded, {"content-type": "text/html; charset=windows-1251"}
+
+    monkeypatch.setattr("book_bot.scrapers.russia.http_client.get_text", fake_get_text)
+    sc = AlibRuScraper()
+    offers = await sc.fetch_offers()
+    assert len(captured_urls) == 1
+    assert "tfind=%CA%EE%F0%E0%EB%E8%ED%E0+%C3%E5%E9%EC%E0%ED" in captured_urls[0]
+    assert len(offers) == 1
+    assert "Коралина" in offers[0].title

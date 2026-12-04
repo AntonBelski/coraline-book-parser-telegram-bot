@@ -3,7 +3,7 @@ from __future__ import annotations
 import asyncio
 import random
 import re
-from urllib.parse import quote
+from urllib.parse import quote, quote_plus
 from bs4 import BeautifulSoup
 
 from book_bot.config import settings
@@ -37,17 +37,15 @@ class AvitoScraper(BaseBookScraper):
 
     @staticmethod
     def _avito_headers(ua: str, referer: str) -> dict[str, str]:
-        return {
-            "User-Agent": ua,
-            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
-            "Accept-Language": "ru-RU,ru;q=0.9,en-US;q=0.5,en;q=0.3",
-            "Referer": referer,
-            "Upgrade-Insecure-Requests": "1",
-            "Sec-Fetch-Dest": "document",
-            "Sec-Fetch-Mode": "navigate",
-            "Sec-Fetch-Site": "same-origin",
-            "Sec-Fetch-User": "?1",
+        hdrs: dict[str, str] = {
+            "Accept-Language": "ru-RU,ru;q=0.9,en-US;q=0.8,en;q=0.7",
         }
+        if ua:
+            hdrs["User-Agent"] = ua
+        if referer:
+            hdrs["Referer"] = referer
+            hdrs["Sec-Fetch-Site"] = "same-origin"
+        return hdrs
 
     async def _close_avito_session(self, state: dict) -> None:
         sess = state.pop("session", None)
@@ -130,7 +128,7 @@ class AvitoScraper(BaseBookScraper):
             "proxy": http_client.get_active_ru_proxy(),
             "prof_idx": 1,  # Start with chrome124 (less blocked on Avito)
         }
-        prev_referer = "https://www.avito.ru/"
+        prev_referer = ""
 
         try:
             for q_idx, (q, is_karolina_typo) in enumerate(query_specs):
@@ -518,7 +516,7 @@ class AlibRuScraper(BaseBookScraper):
             self._mark_skipped(f"{skip_reason} (DDoS-Guard)")
             return []
 
-        url = f"https://www.alib.ru/find3.php4?tfind={quote('Коралина Гейман')}"
+        url = f"https://www.alib.ru/find3.php4?tfind={quote_plus('Коралина Гейман'.encode('cp1251'))}"
         self._record_url(url)
         status, html, _ = await http_client.get_text(url, prefer_ru_proxy=True)
         if status != 200 or not html or is_waf_challenge_page(html):

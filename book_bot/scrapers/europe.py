@@ -480,11 +480,11 @@ class AbeBooksGroupScraper(BaseBookScraper):
 
 
 class BooklookerScraper(BaseBookScraper):
-    """Booklooker.de (polled every 45 min; MyraCloud rate-limits datacenter IPs)."""
+    """Booklooker.de (polled once per day via proxy; MyraCloud rate-limits datacenter IPs)."""
 
     source_name = "booklooker.de"
     region = "EU"
-    interval_minutes = 10080  # Once per week
+    interval_minutes = 1440  # Once per day
 
     async def fetch_offers(self) -> list[BookOffer]:
         allowed, skip_reason = settings.should_run_strict_waf()
@@ -633,7 +633,7 @@ EU_GENERIC_BOARD_CONFIGS: tuple[GenericBoardConfig, ...] = (
         ),
         link_pattern=r"/[a-z0-9_-]+/[a-z0-9_-]+/\d+$",
         default_currency="EUR",
-        interval_minutes=10080,  # Once per week
+        interval_minutes=1440,  # Once per day
         is_book_category=True,
         requires_strict_waf=True,
         require_title_match=True,
@@ -659,7 +659,7 @@ EU_GENERIC_BOARD_CONFIGS: tuple[GenericBoardConfig, ...] = (
         ),
         link_pattern=r"-\d{8,}$",
         default_currency="CZK",
-        interval_minutes=10080,  # Once per week
+        interval_minutes=1440,  # Once per day
         requires_strict_waf=True,
     ),
     GenericBoardConfig(

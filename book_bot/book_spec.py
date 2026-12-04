@@ -20,11 +20,32 @@ ORIGINAL_EDITION_FACTS: dict[str, str] = {
     "language": "Русский",
 }
 
-NON_BOOK_TOY_OR_MERCH_KEYWORDS: tuple[str, ...] = (
+_CYRILLIC_CHECK_RE = re.compile(r"[А-Яа-яЁё]")
+_MIXED_WORD_RE = re.compile(r"[A-Za-zА-Яа-яЁё]+")
+_HOMOGLYPH_TABLE = str.maketrans(
+    "AaBbCcEeHhKkMmOoPpTtXxYy",
+    "АаВвСсЕеНнКкМмОоРрТтХхУу",
+)
+
+
+def _normalize_cyrillic_homoglyphs(text: str) -> str:
+    """Convert Latin lookalikes inside Cyrillic words back to Cyrillic letters."""
+    if not text:
+        return ""
+    return _MIXED_WORD_RE.sub(
+        lambda m: (
+            m.group(0).translate(_HOMOGLYPH_TABLE)
+            if _CYRILLIC_CHECK_RE.search(m.group(0))
+            else m.group(0)
+        ),
+        text,
+    )
+
+
+ALWAYS_REJECT_MERCH_KEYWORDS: tuple[str, ...] = (
     "dvd",
     "blu-ray",
     "bluray",
-    "мультфильм",
     "soundtrack",
     "винил",
     "vinyl",
@@ -33,31 +54,14 @@ NON_BOOK_TOY_OR_MERCH_KEYWORDS: tuple[str, ...] = (
     "audiobook",
     "аудиокнига",
     "funko",
-    "кукла",
-    "лялька",
-    "doll",
-    "фигурк",
-    "figurine",
-    "игрушк",
     "тип: игрушки",
     "мягкая игрушка",
-    "брелок",
     "bagcharm",
     "keychain",
     "naszyjnik",
     "bransoletka",
     "kolczyki",
     "wisiorek",
-    "наклейк",
-    "значок",
-    "плакат",
-    "постер",
-    "poster",
-    "подушка",
-    "рюкзак",
-    "раскраск",
-    "футболка",
-    "худи",
     "ковролин",
     "ковралан",
     "alpaki",
@@ -77,21 +81,39 @@ NON_BOOK_TOY_OR_MERCH_KEYWORDS: tuple[str, ...] = (
     "литрес",
 )
 
-STOP_KEYWORDS: tuple[str, ...] = NON_BOOK_TOY_OR_MERCH_KEYWORDS + (
+CONTEXTUAL_MERCH_KEYWORDS: tuple[str, ...] = (
+    "мультфильм",
     "фильм",
     "film",
+    "кукла",
+    "лялька",
+    "doll",
+    "фигурк",
+    "figurine",
+    "игрушк",
+    "брелок",
+    "наклейк",
+    "значок",
+    "плакат",
+    "постер",
+    "poster",
+    "подушка",
+    "рюкзак",
+    "раскраск",
+    "футболка",
+    "худи",
+)
+
+NON_BOOK_TOY_OR_MERCH_KEYWORDS: tuple[str, ...] = (
+    ALWAYS_REJECT_MERCH_KEYWORDS + CONTEXTUAL_MERCH_KEYWORDS
+)
+
+STOP_KEYWORDS: tuple[str, ...] = (
     "читаем в оригинале",
     "билингва",
     "метод чтения",
     "уровень 4",
     "upper-intermediate",
-    "крис ридделл",
-    "крис риддел",
-    "кріс рідделл",
-    "рідделл",
-    "ридделл",
-    "риддел",
-    "riddell",
     "крейг расселл",
     "p. craig russell",
     "графический роман",
@@ -122,6 +144,22 @@ STOP_KEYWORDS: tuple[str, ...] = NON_BOOK_TOY_OR_MERCH_KEYWORDS + (
     "auf deutsch",
     "en français",
 )
+
+
+def _has_non_negated_riddell(lower: str) -> bool:
+    """Return True if Chris Riddell is referenced as illustrator (ignore negations like 'не Крис Ридделл')."""
+    for m in re.finditer(
+        r"(?:(?:крис[ауо]?|кріс[ауо]?|chris)\s+)?(?:ридделл?|рідделл?|riddell)",
+        lower,
+    ):
+        prefix = lower[max(0, m.start() - 28):m.start()]
+        if re.search(
+            r"(?:^|[\s(\[«\"'—–-])(?:не|без(?:\s+илл\w*)?|кроме|not|no|nie|ohne)\s+$",
+            prefix,
+        ):
+            continue
+        return True
+    return False
 
 NON_GAIMAN_KAROLINA_HINTS: tuple[str, ...] = (
     "каролина черри",
@@ -205,12 +243,14 @@ def score_book_probability(
       20-44 -> MEDIUM (СРЕДНЯЯ)
       < 20  -> LOW (НИЗКАЯ)
     """
-    combined = f"{title or ''} {description or ''}".strip()
+    norm_title = _normalize_cyrillic_homoglyphs(title or "")
+    norm_desc = _normalize_cyrillic_homoglyphs(description or "")
+    combined = f"{norm_title} {norm_desc}".strip()
     lower = combined.lower()
-    title_lower = (title or "").lower()
+    title_lower = norm_title.lower()
 
-    # Reject toys/DVD/merch even if someone pasted an ISBN in a template
-    for merch_kw in NON_BOOK_TOY_OR_MERCH_KEYWORDS:
+    # Always reject discs/digital books/explicit toy categories regardless of context
+    for merch_kw in ALWAYS_REJECT_MERCH_KEYWORDS:
         if merch_kw in lower:
             return ProbabilityResult(
                 accepted=False,
@@ -220,6 +260,39 @@ def score_book_probability(
                 reason=f"stop-word: {merch_kw.strip()}",
                 match_level="REJECT",
             )
+
+    # Reject if contextual merch words appear directly in the listing title
+    for merch_kw in CONTEXTUAL_MERCH_KEYWORDS:
+        if merch_kw in title_lower:
+            return ProbabilityResult(
+                accepted=False,
+                level="REJECT",
+                label_ru="ОТКЛОНЕНО",
+                score=0,
+                reason=f"stop-word: {merch_kw.strip()}",
+                match_level="REJECT",
+            )
+
+    # In description, tolerate contextual merch words (e.g. "обложкой из мультфильма",
+    # "киноартом (кукла Коралина)", "подарки: мягкий брелок") ONLY when clearly selling a book.
+    has_title_book_word = bool(
+        re.search(r"\b(книг[аиуе]?|повест[ьи]|издани[ея]|book|ksi[aą][zż]ka|buch|knyga)\b", title_lower)
+    )
+    has_desc_book_meta = bool(
+        re.search(r"(вид книги|издательств|перепл[её]т|обложк[аиуе]|страниц|тираж|isbn|повест[ьи])", lower)
+    )
+    is_clearly_a_book = has_title_book_word or has_desc_book_meta
+    if not is_clearly_a_book:
+        for merch_kw in CONTEXTUAL_MERCH_KEYWORDS:
+            if merch_kw in lower:
+                return ProbabilityResult(
+                    accepted=False,
+                    level="REJECT",
+                    label_ru="ОТКЛОНЕНО",
+                    score=0,
+                    reason=f"stop-word: {merch_kw.strip()}",
+                    match_level="REJECT",
+                )
 
     matched_isbn = has_target_isbn(combined)
     if matched_isbn:
@@ -264,6 +337,16 @@ def score_book_probability(
                 reason=f"stop-word: {bad.strip()}",
                 match_level="REJECT",
             )
+
+    if _has_non_negated_riddell(lower):
+        return ProbabilityResult(
+            accepted=False,
+            level="REJECT",
+            label_ru="ОТКЛОНЕНО",
+            score=0,
+            reason="stop-word: крис ридделл",
+            match_level="REJECT",
+        )
 
     if re.search(r"год\s+(?:выхода|издания)\s*[:\-]?\s*20(?:1[3-9]|2[0-9])", lower):
         return ProbabilityResult(
@@ -402,6 +485,17 @@ def score_book_probability(
         score += 15
         pos_signals.append("илл. Д. Маккина")
 
+    if re.search(r"(?:киноарт|генри\s+селик|селика|кукольн\w*\s+мультфильм)", lower):
+        score += 15
+        pos_signals.append("кинообложка / мультфильм Г. Селика")
+
+    if re.search(
+        r"(?:тираж\w*\D{0,25}(?:7\s?500|5\s?000|3\s?000)|(?:7\s?500|5\s?000)\s*(?:экз|штук))",
+        lower,
+    ):
+        score += 15
+        pos_signals.append("тираж 7500/5000 экз.")
+
     if re.search(r"\b(219|220|224)\s*(?:с\.|стр|pages|p\.)", lower) or re.search(r"страниц\s*[:\-]?\s*(219|220|224)\b", lower):
         score += 15
         pos_signals.append("219–224 стр.")
@@ -433,7 +527,11 @@ def score_book_probability(
         score -= 20
         neg_signals.append(f"другой объём ({other_pages.group(1)} стр.)")
 
-    if any(k in lower for k in ("комплект", "набор", "zestaw", "pakiet", "лотом", "серия книг")) or re.search(r"\b[2-9]x\b", lower):
+    if re.search(
+        r"(?:комплект\s+книг|набор\s+книг|книг[иа]?\s+комплект|книг[иа]?\s+набор|"
+        r"\bлотом\b|\bсерия\s+книг\b|\bzestaw\b|\bpakiet\b|\b[2-9]x\b|\b[2-9]\s+книг[и]?\b)",
+        lower,
+    ):
         score -= 10
         neg_signals.append("комплект/лот из нескольких книг")
 
