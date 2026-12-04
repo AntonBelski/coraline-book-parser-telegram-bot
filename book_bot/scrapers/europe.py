@@ -484,7 +484,7 @@ class BooklookerScraper(BaseBookScraper):
 
     source_name = "booklooker.de"
     region = "EU"
-    interval_minutes = 45
+    interval_minutes = 10080  # Once per week
 
     async def fetch_offers(self) -> list[BookOffer]:
         allowed, skip_reason = settings.should_run_strict_waf()
@@ -493,7 +493,7 @@ class BooklookerScraper(BaseBookScraper):
             return []
         url = "https://www.booklooker.de/B%C3%BCcher/Angebote/isbn=9785170596270"
         self._record_url(url)
-        status, html, _ = await http_client.get_text(url, use_jina_html_on_block=False)
+        status, html, _ = await http_client.get_text(url, use_jina_html_on_block=False, use_proxy=True)
         if status != 200 or not html or is_waf_challenge_page(html):
             self._record_failure(f"HTTP {status} / MyraCloud check on {url}")
             return []
@@ -565,7 +565,11 @@ class GenericLinkBoardScraper(BaseBookScraper):
 
         for q, url in self.cfg.search_urls:
             self._record_url(url)
-            status, html, _ = await http_client.get_text(url, prefer_profile_order=(1, 0))
+            status, html, _ = await http_client.get_text(
+                url,
+                prefer_profile_order=(1, 0),
+                use_proxy=(self.cfg.source_name in ("aukro.cz", "sena.lt")),
+            )
             if status != 200 or not html or is_waf_challenge_page(html):
                 hint = (
                     " [configure CF_WORKER_PROXY_URL or PROXY_URLS]"
@@ -629,7 +633,7 @@ EU_GENERIC_BOARD_CONFIGS: tuple[GenericBoardConfig, ...] = (
         ),
         link_pattern=r"/[a-z0-9_-]+/[a-z0-9_-]+/\d+$",
         default_currency="EUR",
-        interval_minutes=15,
+        interval_minutes=10080,  # Once per week
         is_book_category=True,
         requires_strict_waf=True,
         require_title_match=True,
@@ -655,7 +659,7 @@ EU_GENERIC_BOARD_CONFIGS: tuple[GenericBoardConfig, ...] = (
         ),
         link_pattern=r"-\d{8,}$",
         default_currency="CZK",
-        interval_minutes=15,
+        interval_minutes=10080,  # Once per week
         requires_strict_waf=True,
     ),
     GenericBoardConfig(

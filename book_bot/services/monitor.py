@@ -73,11 +73,13 @@ MATCH_BADGES: dict[str, str] = {
 async def _download_offer_photo_jpeg(offer: BookOffer) -> Optional[bytes]:
     if not offer.image_url:
         return None
-    is_ru_waf = offer.source in ("avito.ru", "alib.ru", "meshok.net", "farpost.ru")
+    is_ru_proxy = offer.source in ("avito.ru", "alib.ru", "meshok.net")
+    is_eu_proxy = offer.source in ("knizkindom.pl", "aukro.cz", "sena.lt", "booklooker.de")
     status, raw, _ = await http_client.get_bytes(
         offer.image_url,
         headers={"Referer": offer.url},
-        prefer_ru_proxy=is_ru_waf,
+        prefer_ru_proxy=is_ru_proxy,
+        use_proxy=is_eu_proxy,
     )
     if status != 200 or not raw:
         return None
@@ -100,6 +102,16 @@ async def _download_offer_photo_jpeg(offer: BookOffer) -> Optional[bytes]:
     if raw.startswith(b"\xff\xd8\xff") or raw.startswith(b"\x89PNG"):
         return raw
     return None
+
+
+def _format_cadence(minutes: int) -> str:
+    if minutes >= 10080 and minutes % 1440 == 0:
+        return f"{minutes // 1440}d"
+    if minutes >= 1440 and minutes % 1440 == 0:
+        return f"{minutes // 1440}d"
+    if minutes >= 60 and minutes % 60 == 0:
+        return f"{minutes // 60}h"
+    return f"{minutes}m"
 
 
 def build_offer_alert_text(offer: BookOffer, *, max_len: int = 1024) -> str:
@@ -255,8 +267,9 @@ class WorkflowSessionStats:
             "PER-SITE ATTEMPTS SUMMARY:",
         ]
         for idx, r in enumerate(rows, start=1):
+            cad = _format_cadence(int(r["interval"]))
             lines.append(
-                f"  {idx:2d}) {str(r['site']):<22} [{str(r['region']):<12} | {int(r['interval']):>2d}m] : "
+                f"  {idx:2d}) {str(r['site']):<22} [{str(r['region']):<12} | {cad:>3s}] : "
                 f"{int(r['succeeded']):2d}/{int(r['attempts']):<2d} succeeded ({float(r['success_rate']):5.1f}%) "
                 f"| offers={int(r['offers_found'])} | new={int(r['new_books_found'])}"
             )
@@ -280,8 +293,9 @@ class WorkflowSessionStats:
             "| --- | --- | ---: | ---: | ---: | ---: | ---: |",
         ]
         for r in self.get_site_rows():
+            cad = _format_cadence(int(r["interval"]))
             lines.append(
-                f"| `{r['site']}` | {r['region']} | {r['interval']}m | "
+                f"| `{r['site']}` | {r['region']} | {cad} | "
                 f"{r['succeeded']}/{r['attempts']} | {float(r['success_rate']):.1f}% | {r['offers_found']} | {r['new_books_found']} |"
             )
         return "\n".join(lines) + "\n"
@@ -380,6 +394,34 @@ class CoralineMonitorService:
             sc for sc in self.scrapers if (elapsed_min % max(1, sc.interval_minutes)) == 0
         ]
 
+    async def select_due_scrapers_persistent(
+        self,
+        *,
+        base_interval_minutes: int = 5,
+        force_all: bool = False,
+        now_utc: Optional[datetime] = None,
+    ) -> list[BaseBookScraper]:
+        """Select due scrapers using persisted per-site timestamps so 30m/1d/7d cadences survive restarts."""
+        if force_all:
+            return list(self.scrapers)
+        now = now_utc or datetime.now(timezone.utc)
+        last_map = await self.db.get_last_attempt_map()
+        base_min = max(1, base_interval_minutes)
+        due: list[BaseBookScraper] = []
+        for sc in self.scrapers:
+            interval = max(1, sc.interval_minutes)
+            if interval <= base_min:
+                due.append(sc)
+                continue
+            last_dt = last_map.get(sc.source_name)
+            if last_dt is None:
+                due.append(sc)
+                continue
+            elapsed_sec = (now - last_dt).total_seconds()
+            if elapsed_sec >= (interval - 1) * 60:
+                due.append(sc)
+        return due
+
     async def run_scan_pass(
         self,
         *,
@@ -391,12 +433,12 @@ class CoralineMonitorService:
         http_client.clear_cache()
         await currency_converter.refresh_if_needed()
 
-        due = self.select_due_scrapers(
-            tick_index=tick_index,
+        due = await self.select_due_scrapers_persistent(
             base_interval_minutes=base_interval_minutes,
             force_all=force_all,
         )
         reports = list(await asyncio.gather(*(sc.scrape_with_report() for sc in due)))
+        await self.db.mark_sites_attempted([r.source for r in reports])
 
         seen_keys = await self.db.get_seen_keys()
         rejected_keys = await self.db.get_rejected_keys()
@@ -561,7 +603,7 @@ class CoralineMonitorService:
             lines.append("SUCCEEDED SITES & SCRAPED QUERY URLS:")
             for r in succeeded:
                 lines.append(
-                    f"  [OK]          {r.source:<22} ({r.region:<12}, {r.interval_minutes:>2d}m) "
+                    f"  [OK]          {r.source:<22} ({r.region:<12}, {_format_cadence(r.interval_minutes):>3s}) "
                     f"| found={len(r.offers):<3} (new={r.new_offers_count}, cached={r.cached_offers_count}) "
                     f"| {r.duration_sec:.1f}s"
                 )
@@ -577,7 +619,7 @@ class CoralineMonitorService:
                 tag = "[FAILED/SKIP]" if r.skipped else "[FAILED]     "
                 err_txt = f"SKIPPED: {r.skip_reason or 'disabled'}" if r.skipped else (r.error_message or "unknown")
                 lines.append(
-                    f"  {tag} {r.source:<22} ({r.region:<12}, {r.interval_minutes:>2d}m) "
+                    f"  {tag} {r.source:<22} ({r.region:<12}, {_format_cadence(r.interval_minutes):>3s}) "
                     f"| err={err_txt} | {r.duration_sec:.1f}s"
                 )
                 for u in r.urls_scraped:

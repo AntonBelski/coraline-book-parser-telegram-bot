@@ -99,6 +99,14 @@ class Database:
                 );
                 """
             )
+            await db.execute(
+                """
+                CREATE TABLE IF NOT EXISTS site_schedule (
+                    source TEXT PRIMARY KEY,
+                    last_attempt_at TEXT NOT NULL
+                );
+                """
+            )
             await db.commit()
 
     async def ensure_subscriber(self, chat_id: int) -> None:
@@ -130,6 +138,57 @@ class Database:
             ) as cur:
                 rows = await cur.fetchall()
                 return {(str(r[0]), str(r[1])) for r in rows}
+
+    @staticmethod
+    def _parse_utc_timestamp(raw: str) -> Optional[datetime]:
+        s = (raw or "").strip()
+        if not s:
+            return None
+        try:
+            if s.endswith(" UTC"):
+                return datetime.strptime(s, "%Y-%m-%d %H:%M:%S UTC").replace(tzinfo=timezone.utc)
+            dt = datetime.fromisoformat(s.replace("Z", "+00:00"))
+            return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+        except Exception:
+            return None
+
+    async def get_last_attempt_map(self) -> dict[str, datetime]:
+        """Return persisted UTC timestamp of the last scan attempt for every site."""
+        result: dict[str, datetime] = {}
+        async with aiosqlite.connect(self.db_path) as db:
+            async with db.execute("SELECT source, last_attempt_at FROM site_schedule;") as cur:
+                for src, ts in await cur.fetchall():
+                    dt = self._parse_utc_timestamp(str(ts))
+                    if dt is not None:
+                        result[str(src)] = dt
+            async with db.execute(
+                "SELECT source, MAX(logged_at) FROM scan_run_site_logs GROUP BY source;"
+            ) as cur:
+                for src, ts in await cur.fetchall():
+                    if str(src) not in result and ts:
+                        dt = self._parse_utc_timestamp(str(ts))
+                        if dt is not None:
+                            result[str(src)] = dt
+        return result
+
+    async def mark_sites_attempted(
+        self, sources: list[str], attempted_at: Optional[datetime] = None
+    ) -> None:
+        """Persist the latest scan attempt timestamp per site so cadences survive restarts."""
+        if not sources:
+            return
+        ts_iso = (attempted_at or datetime.now(timezone.utc)).isoformat()
+        unique_sources = list(dict.fromkeys(sources))
+        async with aiosqlite.connect(self.db_path) as db:
+            await db.executemany(
+                """
+                INSERT INTO site_schedule (source, last_attempt_at)
+                VALUES (?, ?)
+                ON CONFLICT(source) DO UPDATE SET last_attempt_at = excluded.last_attempt_at;
+                """,
+                [(src, ts_iso) for src in unique_sources],
+            )
+            await db.commit()
 
     async def mark_rejected_seen(self, offer: BookOffer, reject_reason: str) -> None:
         """Cache a detail-rejected listing ID so it is never fetched or alerted again."""

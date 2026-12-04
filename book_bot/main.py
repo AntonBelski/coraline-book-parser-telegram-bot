@@ -187,7 +187,7 @@ async def run_daemon(
                 _, reports, _ = await monitor.run_scan_pass(
                     tick_index=current_tick,
                     base_interval_minutes=effective_base,
-                    force_all=is_initial,
+                    force_all=False,
                 )
                 session_stats.record_pass(reports)
                 if monitor.last_run_failed_sites_count > 0:

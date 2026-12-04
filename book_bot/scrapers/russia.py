@@ -33,7 +33,7 @@ class AvitoScraper(BaseBookScraper):
 
     source_name = "avito.ru"
     region = "RU"
-    interval_minutes = 5
+    interval_minutes = 30
 
     @staticmethod
     def _avito_headers(ua: str, referer: str) -> dict[str, str]:
@@ -128,7 +128,7 @@ class AvitoScraper(BaseBookScraper):
         session_state: dict = {
             "session": None,
             "proxy": http_client.get_active_ru_proxy(),
-            "prof_idx": 0,
+            "prof_idx": 1,  # Start with chrome124 (less blocked on Avito)
         }
         prev_referer = "https://www.avito.ru/"
 
@@ -220,7 +220,7 @@ class FarpostScraper(BaseBookScraper):
 
         for q, url in urls:
             self._record_url(url)
-            status, html, _ = await http_client.get_text(url, prefer_ru_proxy=True)
+            status, html, _ = await http_client.get_text(url)
             if status != 200 or not html or is_waf_challenge_page(html):
                 self._record_failure(f"HTTP {status} on {url}")
                 continue
@@ -385,7 +385,7 @@ class KnizkinDomScraper(BaseBookScraper):
 
     source_name = "knizkindom.pl"
     region = "PL"
-    interval_minutes = 5
+    interval_minutes = 1440  # Once per day
 
     @staticmethod
     def _strip_html(raw: str) -> str:
@@ -485,7 +485,7 @@ class KnizkinDomScraper(BaseBookScraper):
                 f"?search={quote(q)}&per_page=30&orderby=date&order=desc"
             )
             self._record_url(api_url)
-            status, payload = await http_client.get_json(api_url)
+            status, payload = await http_client.get_json(api_url, use_proxy=True)
             if status == 200 and isinstance(payload, list):
                 any_ok = True
                 offers.extend(self._parse_store_api_items(payload, q))
@@ -493,7 +493,7 @@ class KnizkinDomScraper(BaseBookScraper):
 
             html_url = f"https://knizkindom.pl/?s={quote(q)}&post_type=product"
             self._record_url(html_url)
-            h_status, html, _ = await http_client.get_text(html_url)
+            h_status, html, _ = await http_client.get_text(html_url, use_proxy=True)
             if h_status == 200 and html and not is_waf_challenge_page(html):
                 any_ok = True
                 offers.extend(self._parse_html_cards(html, q))
@@ -510,7 +510,7 @@ class AlibRuScraper(BaseBookScraper):
 
     source_name = "alib.ru"
     region = "RU"
-    interval_minutes = 15
+    interval_minutes = 1440  # Once per day
 
     async def fetch_offers(self) -> list[BookOffer]:
         allowed, skip_reason = settings.should_run_strict_waf()
@@ -558,7 +558,7 @@ class MeshokScraper(BaseBookScraper):
 
     source_name = "meshok.net"
     region = "RU"
-    interval_minutes = 15
+    interval_minutes = 1440  # Once per day
 
     async def fetch_offers(self) -> list[BookOffer]:
         allowed, skip_reason = settings.should_run_strict_waf()

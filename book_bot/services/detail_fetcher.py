@@ -52,7 +52,7 @@ def _extract_html_detail_text(html: str, source: str) -> str:
             if txt and txt not in parts:
                 parts.append(txt)
 
-    if not parts:
+    if not parts and source != "avito.ru":
         for tag in soup.select("script, style, nav, footer, header, noscript"):
             tag.decompose()
         body_txt = _clean_text(soup.get_text(" "), 1600)
@@ -161,7 +161,8 @@ async def _fetch_olx_detail(offer: BookOffer) -> tuple[Optional[str], Optional[s
 
 async def _fetch_html_detail(offer: BookOffer) -> tuple[Optional[str], Optional[str]]:
     is_avito = offer.source == "avito.ru"
-    is_ru_waf = offer.source in ("avito.ru", "alib.ru", "meshok.net", "farpost.ru")
+    is_ru_waf = offer.source in ("avito.ru", "alib.ru", "meshok.net")
+    is_eu_proxy = offer.source in ("knizkindom.pl", "aukro.cz", "sena.lt", "booklooker.de")
     is_vinted = offer.source.startswith("vinted.")
     extra_hdrs = (
         {"Accept-Language": "ru-RU,ru;q=0.9", "Referer": "https://www.avito.ru/"}
@@ -177,7 +178,8 @@ async def _fetch_html_detail(offer: BookOffer) -> tuple[Optional[str], Optional[
             use_jina_html_on_block=(not is_avito),
             use_cf_worker_on_block=(not is_avito),
             prefer_ru_proxy=is_ru_waf,
-            prefer_profile_order=(1, 0) if not is_avito else (0, 1),
+            use_proxy=is_eu_proxy,
+            prefer_profile_order=(1, 0),
         )
         if status == 200 and html and not is_waf_challenge_page(html):
             text = _extract_html_detail_text(html, offer.source)

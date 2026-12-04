@@ -100,13 +100,13 @@ class AntiBlockHttpClient:
                 await asyncio.sleep(wait_for)
             self._domain_last_call[domain] = time.monotonic()
 
-    def _choose_proxy(self, prefer_ru: bool = False) -> str | None:
-        # Hold one sticky proxy per pass so Avito / WAF sites do not see rapid IP hops mid-scan
+    def _choose_proxy(self, prefer_ru: bool = False, use_eu_proxy: bool = False) -> str | None:
+        # Hold one sticky proxy per pass and use proxies ONLY when explicitly requested
         if prefer_ru and settings.ru_proxy_urls:
             if self._sticky_ru_proxy not in settings.ru_proxy_urls:
                 self._sticky_ru_proxy = random.choice(settings.ru_proxy_urls)
             return self._sticky_ru_proxy
-        if settings.proxy_urls:
+        if use_eu_proxy and settings.proxy_urls:
             if self._sticky_proxy not in settings.proxy_urls:
                 self._sticky_proxy = random.choice(settings.proxy_urls)
             return self._sticky_proxy
@@ -159,6 +159,7 @@ class AntiBlockHttpClient:
         use_jina_html_on_block: bool = True,
         use_cache: bool = True,
         prefer_ru_proxy: bool = False,
+        use_proxy: bool = False,
         prefer_profile_order: tuple[int, ...] = (0, 1),
     ) -> tuple[int, str, dict[str, str]]:
         if use_cache:
@@ -178,7 +179,7 @@ class AntiBlockHttpClient:
             await self._throttle_domain(domain)
             self.record_external_call(url)
 
-            proxy = self._choose_proxy(prefer_ru=prefer_ru_proxy)
+            proxy = self._choose_proxy(prefer_ru=prefer_ru_proxy, use_eu_proxy=use_proxy)
             target_url, req_headers = self._build_target_url_and_headers(url, headers, use_cf_worker=False)
             status, text, resp_headers = await self._execute_get(
                 target_url,
@@ -255,6 +256,7 @@ class AntiBlockHttpClient:
         headers: dict[str, str] | None = None,
         timeout: float = 20.0,
         prefer_ru_proxy: bool = False,
+        use_proxy: bool = False,
     ) -> tuple[int, dict | list | None]:
         json_headers = {"Accept": "application/json, text/plain, */*"}
         if headers:
@@ -265,6 +267,7 @@ class AntiBlockHttpClient:
             timeout=timeout,
             use_jina_html_on_block=False,
             prefer_ru_proxy=prefer_ru_proxy,
+            use_proxy=use_proxy,
         )
         if status >= 400 or not text:
             return status, None
@@ -279,6 +282,7 @@ class AntiBlockHttpClient:
         headers: dict[str, str] | None = None,
         timeout: float = 15.0,
         prefer_ru_proxy: bool = False,
+        use_proxy: bool = False,
         max_bytes: int = 9_500_000,
     ) -> tuple[int, bytes, str]:
         """Download binary media (e.g., listing cover photo) safely for Telegram upload."""
@@ -288,7 +292,7 @@ class AntiBlockHttpClient:
         }
         if headers:
             req_hdrs.update(headers)
-        proxy = self._choose_proxy(prefer_ru=prefer_ru_proxy)
+        proxy = self._choose_proxy(prefer_ru=prefer_ru_proxy, use_eu_proxy=use_proxy)
         self.record_external_call(url)
 
         if HAS_CURL_CFFI:

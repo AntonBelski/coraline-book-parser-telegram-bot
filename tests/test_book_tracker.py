@@ -75,16 +75,17 @@ def test_cadence_selection(tmp_path) -> None:
 
     tick0 = {s.source_name for s in svc.select_due_scrapers(tick_index=0, base_interval_minutes=5)}
     tick1 = {s.source_name for s in svc.select_due_scrapers(tick_index=1, base_interval_minutes=5)}
-    tick3 = {s.source_name for s in svc.select_due_scrapers(tick_index=3, base_interval_minutes=5)}
-    tick9 = {s.source_name for s in svc.select_due_scrapers(tick_index=9, base_interval_minutes=5)}
-    tick12 = {s.source_name for s in svc.select_due_scrapers(tick_index=12, base_interval_minutes=5)}
+    tick6 = {s.source_name for s in svc.select_due_scrapers(tick_index=6, base_interval_minutes=5)}
+    tick288 = {s.source_name for s in svc.select_due_scrapers(tick_index=288, base_interval_minutes=5)}
+    tick2016 = {s.source_name for s in svc.select_due_scrapers(tick_index=2016, base_interval_minutes=5)}
 
-    assert {"kufar.by", "olx.pl", "vinted.pl", "abebooks.com", "ruslania.com", "willhaben.at", "knizkindom.pl", "ss.com"}.issubset(tick1)
-    assert "sena.lt" not in tick1
-    assert "sena.lt" in tick3
-    assert "booklooker.de" not in tick3
-    assert "booklooker.de" in tick9
-    assert "medimops.de" in tick12
+    assert {"kufar.by", "olx.pl", "vinted.pl", "abebooks.com", "ruslania.com", "willhaben.at", "ss.com"}.issubset(tick1)
+    assert "avito.ru" not in tick1
+    assert "avito.ru" in tick6 and "medimops.de" in tick6
+    assert "knizkindom.pl" not in tick6
+    assert {"alib.ru", "meshok.net", "knizkindom.pl"}.issubset(tick288)
+    assert "booklooker.de" not in tick288
+    assert {"aukro.cz", "sena.lt", "booklooker.de"}.issubset(tick2016)
     assert len(tick0) == len(svc.scrapers)
 
 
@@ -638,3 +639,64 @@ async def test_send_offer_alert_uses_photo_and_falls_back(tmp_path, monkeypatch:
     ok2 = await svc._send_offer_alert(12345, offer_no_img)
     assert ok2 is True
     assert len(calls) == 1 and calls[0][0] == "send_message"
+
+
+@pytest.mark.asyncio
+async def test_persistent_schedule_proxy_isolation_and_avito_filters(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from datetime import datetime, timedelta, timezone
+    from book_bot.config import settings
+    from book_bot.services.http_client import AntiBlockHttpClient
+
+    # 1. Persistent scheduling across restarts (30m Avito, 1d RU/PL, 7d EU)
+    db = Database(tmp_path / "sched.db")
+    await db.init()
+    svc = CoralineMonitorService(db=db, bot=None)
+
+    t0 = datetime(2026, 12, 3, 12, 0, tzinfo=timezone.utc)
+    all_names = [s.source_name for s in svc.scrapers]
+    await db.mark_sites_attempted(all_names, attempted_at=t0)
+
+    # +10m: 5m sites due; 30m/1d/7d skipped
+    due_10m = {s.source_name for s in await svc.select_due_scrapers_persistent(base_interval_minutes=5, now_utc=t0 + timedelta(minutes=10))}
+    assert "kufar.by" in due_10m and "olx.pl" in due_10m
+    assert "avito.ru" not in due_10m
+    assert "alib.ru" not in due_10m and "knizkindom.pl" not in due_10m
+    assert "aukro.cz" not in due_10m and "booklooker.de" not in due_10m
+
+    # +30m: Avito due; 1d/7d still skipped
+    due_30m = {s.source_name for s in await svc.select_due_scrapers_persistent(base_interval_minutes=5, now_utc=t0 + timedelta(minutes=30))}
+    assert "avito.ru" in due_30m
+    assert "alib.ru" not in due_30m
+    assert "booklooker.de" not in due_30m
+
+    # +24h: alib.ru, meshok.net, knizkindom.pl due; 7d still skipped
+    due_1d = {s.source_name for s in await svc.select_due_scrapers_persistent(base_interval_minutes=5, now_utc=t0 + timedelta(hours=24))}
+    assert {"alib.ru", "meshok.net", "knizkindom.pl"}.issubset(due_1d)
+    assert "aukro.cz" not in due_1d and "sena.lt" not in due_1d
+
+    # +7d: aukro.cz, sena.lt, booklooker.de due
+    due_7d = {s.source_name for s in await svc.select_due_scrapers_persistent(base_interval_minutes=5, now_utc=t0 + timedelta(days=7))}
+    assert {"aukro.cz", "sena.lt", "booklooker.de"}.issubset(due_7d)
+
+    # 2. Strict proxy isolation: direct sites get None even when proxies are configured
+    client = AntiBlockHttpClient()
+    monkeypatch.setattr(settings, "ru_proxy_urls", ["http://ru:8000"])
+    monkeypatch.setattr(settings, "proxy_urls", ["http://eu:8000"])
+    assert client._choose_proxy(prefer_ru=False, use_eu_proxy=False) is None
+    assert client._choose_proxy(prefer_ru=False, use_eu_proxy=True) == "http://eu:8000"
+    assert client._choose_proxy(prefer_ru=True, use_eu_proxy=False) == "http://ru:8000"
+
+    # 3. Avito detail extractor must ignore recommendations/footer when description is missing
+    avito_html = """
+    <html><body>
+      <nav><a href="/comics">Комикс Правила Дорожного Движения</a></nav>
+      <footer>Частное лицо · На Авито c 2025 года</footer>
+    </body></html>
+    """
+    assert detail_fetcher._extract_html_detail_text(avito_html, "avito.ru") == ""
+
+    # 4. Single-'л' Крис Риддел rejected
+    res = score_book_probability("Нил Гейман Коралина", "иллюстрации Крис Риддел", is_book_category=True)
+    assert not res.accepted and "риддел" in res.reason
