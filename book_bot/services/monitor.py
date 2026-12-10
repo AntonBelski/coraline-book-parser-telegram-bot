@@ -4,7 +4,9 @@ import asyncio
 import html
 import io
 import logging
-from datetime import datetime, timezone
+import os
+import re
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Optional
 
@@ -17,6 +19,7 @@ try:
 except ImportError:
     Image = None  # type: ignore[assignment]
 
+from book_bot.config import settings
 from book_bot.db import Database
 from book_bot.models import (
     BookOffer,
@@ -646,11 +649,27 @@ class CoralineMonitorService:
         summary_text = "\n".join(lines)
         print(summary_text, flush=True)
 
+        compact_log_entry = _build_compact_pass_log(
+            started_at=started_at,
+            finished_at=finished_at,
+            tick_index=tick_index,
+            overall_status=overall_status,
+            succeeded=succeeded,
+            failed=failed,
+            skipped_as_fail=skipped_as_fail,
+            total_offers=total_offers,
+            new_alerts=new_alerts,
+        )
         try:
             log_file = Path(self.db.db_path).parent / "scraper_runs.log"
             log_file.parent.mkdir(parents=True, exist_ok=True)
             with log_file.open("a", encoding="utf-8") as fh:
-                fh.write(summary_text + "\n\n")
+                fh.write(compact_log_entry + "\n\n")
+            rotate_run_log(
+                log_file,
+                retention_days=settings.log_retention_days,
+                max_bytes=settings.max_run_log_bytes,
+            )
         except Exception as exc:
             logger.debug("Failed writing scraper_runs.log: %s", exc)
 
@@ -664,3 +683,103 @@ class CoralineMonitorService:
             summary_log=summary_text,
         )
         return summary_text
+
+
+def _build_compact_pass_log(
+    *,
+    started_at: str,
+    finished_at: str,
+    tick_index: int,
+    overall_status: str,
+    succeeded: list[ScraperSiteReport],
+    failed: list[ScraperSiteReport],
+    skipped_as_fail: list[ScraperSiteReport],
+    total_offers: int,
+    new_alerts: int,
+) -> str:
+    """Build a concise per-pass entry for `scraper_runs.log` without repeating cached listings."""
+    lines = [
+        "=" * 92,
+        f"SCAN PASS #{tick_index + 1} | {started_at} -> {finished_at}",
+        f"STATUS   : {overall_status}",
+        f"SUMMARY  : OK={len(succeeded)}/{len(succeeded) + len(failed)} | FAILED={len(failed)} (skipped_as_fail={len(skipped_as_fail)}) | OFFERS={total_offers} | ALERTS={new_alerts}",
+    ]
+    if failed:
+        for r in failed:
+            tag = "[FAILED/SKIP]" if r.skipped else "[FAILED]     "
+            err_txt = f"SKIPPED: {r.skip_reason or 'disabled'}" if r.skipped else (r.error_message or "unknown")
+            lines.append(f"  {tag} {r.source:<22} | err={err_txt[:180]}")
+    lines.append(
+        "ИТОГО ЗА ПРОГОН — ПРОЧИТАНЫ ({}): {}".format(
+            len(succeeded),
+            ", ".join(f"{r.source} ({len(r.offers)})" for r in succeeded) or "нет",
+        )
+    )
+    lines.append(
+        "ИТОГО ЗА ПРОГОН — ОШИБКИ ({}): {}".format(
+            len(failed),
+            ", ".join(
+                f"{r.source} [SKIPPED: {r.skip_reason}]" if r.skipped else f"{r.source} [{(r.error_message or 'err')[:120]}]"
+                for r in failed
+            )
+            or "нет",
+        )
+    )
+    lines.append("=" * 92)
+    return "\n".join(lines)
+
+
+def rotate_run_log(
+    log_file: Path,
+    retention_days: int = 30,
+    max_bytes: int = 10 * 1024 * 1024,
+) -> None:
+    """Drop log blocks older than `retention_days` and cap `scraper_runs.log` at `max_bytes`."""
+    if not log_file.exists():
+        return
+    try:
+        raw = log_file.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return
+    if not raw.strip():
+        return
+
+    cutoff_date = (datetime.now(timezone.utc) - timedelta(days=max(1, retention_days))).date()
+    block_split_re = re.compile(r"(?=^(?:={20,}|📊 WORKFLOW SESSION SUMMARY))", re.MULTILINE)
+    blocks = [b for b in block_split_re.split(raw) if b.strip()]
+    if not blocks:
+        blocks = [raw]
+
+    date_re = re.compile(r"\b(20\d{2}-\d{2}-\d{2})\b")
+    kept: list[str] = []
+    for block in blocks:
+        m = date_re.search(block[:400])
+        if m:
+            try:
+                block_date = datetime.strptime(m.group(1), "%Y-%m-%d").date()
+                if block_date < cutoff_date:
+                    continue
+            except ValueError:
+                pass
+        kept.append(block.rstrip())
+
+    content = ("\n\n".join(kept) + "\n\n") if kept else ""
+    encoded = content.encode("utf-8")
+    if len(encoded) > max_bytes:
+        target_bytes = int(max_bytes * 0.8)
+        tail_str = encoded[-target_bytes:].decode("utf-8", errors="ignore")
+        idx = tail_str.find("\n" + "=" * 20)
+        if idx != -1:
+            tail_str = tail_str[idx + 1 :]
+        else:
+            nl = tail_str.find("\n")
+            if nl != -1:
+                tail_str = tail_str[nl + 1 :]
+        content = tail_str.lstrip("\n")
+
+    if content == raw:
+        return
+
+    tmp_path = log_file.with_name(f"{log_file.name}.tmp")
+    tmp_path.write_text(content, encoding="utf-8")
+    os.replace(tmp_path, log_file)

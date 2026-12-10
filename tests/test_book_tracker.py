@@ -753,3 +753,137 @@ async def test_cp1251_decode_and_alib_ru_cp1251_query(monkeypatch: pytest.Monkey
     assert "tfind=%CA%EE%F0%E0%EB%E8%ED%E0+%C3%E5%E9%EC%E0%ED" in captured_urls[0]
     assert len(offers) == 1
     assert "Коралина" in offers[0].title
+
+
+@pytest.mark.asyncio
+async def test_db_30day_retention_preserves_dedup_and_compacts_logs(tmp_path) -> None:
+    import aiosqlite
+    from datetime import datetime, timedelta, timezone
+
+    db_path = tmp_path / "retention.db"
+    db = Database(db_path)
+    await db.init()
+
+    offer = BookOffer(
+        title="Коралина 2009",
+        source="olx.pl",
+        region="PL",
+        url="https://www.olx.pl/d/oferta/koralina-CID751-ID18IQlr.html",
+        external_id="1045031169",
+        match_level="CANDIDATE",
+        match_reason="Коралина + Гейман",
+        item_price_original=90.0,
+        currency_original="PLN",
+        item_price_pln=90.0,
+    )
+    await db.ensure_subscriber(196462642)
+    await db.upsert_offer(offer)
+    await db.mark_offer_notified(196462642, offer)
+    await db.mark_sites_attempted(["olx.pl"])
+
+    now = datetime.now(timezone.utc)
+    old_ts_space = (now - timedelta(days=35)).strftime("%Y-%m-%d %H:%M:%S UTC")
+    old_ts_iso = (now - timedelta(days=35)).isoformat()
+    recent_ts_space = (now - timedelta(days=5)).strftime("%Y-%m-%d %H:%M:%S UTC")
+
+    verbose_summary = (
+        "=" * 92 + "\n"
+        f"SCAN PASS #1 | {recent_ts_space} -> {recent_ts_space}\n"
+        "STATUS   : SUCCESS\n"
+        "SUMMARY  : OK=1/1 | FAILED=0 (skipped_as_fail=0) | OFFERS=50 | ALERTS=0\n"
+        + ("• cached listing line padding\n" * 1200)
+        + "ИТОГО ЗА ПРОГОН — ОШИБКИ (0): нет\n"
+    )
+    rep = ScraperSiteReport(
+        source="olx.pl",
+        region="PL",
+        interval_minutes=5,
+        urls_scraped=["https://www.olx.pl/api/v1/offers/?query=test"],
+        success=False,
+        offers=[offer],
+        error_message="E" * 350,
+    )
+
+    # Record old run (35d ago) and recent run (5d ago)
+    await db.record_scan_run(
+        started_at=old_ts_space,
+        finished_at=old_ts_space,
+        overall_status="SUCCESS",
+        reports=[rep],
+        total_offers_found=1,
+        new_offers_notified=0,
+        summary_log=verbose_summary,
+    )
+    async with aiosqlite.connect(db_path) as raw_db:
+        await raw_db.execute("UPDATE scan_run_site_logs SET logged_at = ?;", (old_ts_iso,))
+        await raw_db.commit()
+
+    await db.record_scan_run(
+        started_at=recent_ts_space,
+        finished_at=recent_ts_space,
+        overall_status="SUCCESS",
+        reports=[rep],
+        total_offers_found=1,
+        new_offers_notified=0,
+        summary_log=verbose_summary,
+    )
+
+    # Verify compact storage
+    async with aiosqlite.connect(db_path) as raw_db:
+        lengths = await (
+            await raw_db.execute("SELECT LENGTH(summary_log) FROM scan_runs;")
+        ).fetchall()
+        assert all(row[0] <= 600 for row in lengths)
+        site_rows = await (
+            await raw_db.execute("SELECT urls_json, LENGTH(error_message) FROM scan_run_site_logs;")
+        ).fetchall()
+        assert all(r[0] == "[]" and r[1] <= 200 for r in site_rows)
+
+    stats = await db.prune_and_compact(retention_days=30)
+    assert stats["deleted_runs"] == 1
+    assert stats["deleted_site_logs"] == 1
+    assert stats["vacuumed"] == 1
+
+    async with aiosqlite.connect(db_path) as raw_db:
+        runs_left = (await (await raw_db.execute("SELECT COUNT(*) FROM scan_runs;")).fetchone())[0]
+        site_left = (await (await raw_db.execute("SELECT COUNT(*) FROM scan_run_site_logs;")).fetchone())[0]
+        assert runs_left == 1
+        assert site_left == 1
+
+    # Deduplication and schedule state must remain intact
+    assert await db.should_notify_offer(196462642, offer) is False
+    assert ("olx.pl", "1045031169") in await db.get_seen_keys()
+    assert "olx.pl" in await db.get_last_attempt_map()
+
+
+def test_rotate_run_log_30day_retention_and_size_cap(tmp_path) -> None:
+    from datetime import datetime, timedelta, timezone
+    from book_bot.services.monitor import rotate_run_log
+
+    log_path = tmp_path / "scraper_runs.log"
+    now = datetime.now(timezone.utc)
+    old_date = (now - timedelta(days=40)).strftime("%Y-%m-%d %H:%M:%S UTC")
+    new_date = (now - timedelta(days=2)).strftime("%Y-%m-%d %H:%M:%S UTC")
+
+    old_block = (
+        "=" * 92 + "\n"
+        f"SCAN PASS #1 | {old_date} -> {old_date}\n"
+        "STATUS   : SUCCESS\n"
+        "OLD_SENTINEL_TO_DROP\n"
+        + "=" * 92 + "\n\n"
+    )
+    recent_blocks = "".join(
+        "=" * 92 + "\n"
+        f"SCAN PASS #{i} | {new_date} -> {new_date}\n"
+        "STATUS   : SUCCESS\n"
+        f"RECENT_BLOCK_{i} " + ("x" * 240) + "\n"
+        + "=" * 92 + "\n\n"
+        for i in range(1, 20)
+    )
+    log_path.write_text(old_block + recent_blocks, encoding="utf-8")
+
+    rotate_run_log(log_path, retention_days=30, max_bytes=2000)
+    result = log_path.read_text(encoding="utf-8")
+    assert "OLD_SENTINEL_TO_DROP" not in result
+    assert "RECENT_BLOCK_19" in result
+    assert len(result.encode("utf-8")) <= 2000

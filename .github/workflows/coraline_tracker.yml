@@ -77,6 +77,7 @@ jobs:
         if: always()
         run: |
           if [ -f data/coraline_tracker.db ]; then
+            python -c "import asyncio; from book_bot.config import settings; from book_bot.db import Database; from book_bot.services.monitor import rotate_run_log; db=Database(settings.database_path); asyncio.run(db.prune_and_compact(settings.log_retention_days, settings.max_db_bytes)); rotate_run_log(settings.database_path.parent / 'scraper_runs.log', settings.log_retention_days, settings.max_run_log_bytes)" || true
             git config user.name "github-actions[bot]"
             git config user.email "github-actions[bot]@users.noreply.github.com"
             git checkout --orphan temp-db-state

@@ -16,7 +16,7 @@ from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from book_bot.config import settings
 from book_bot.db import Database
 from book_bot.services.http_client import http_client
-from book_bot.services.monitor import CoralineMonitorService, WorkflowSessionStats
+from book_bot.services.monitor import CoralineMonitorService, WorkflowSessionStats, rotate_run_log
 from book_bot.telegram_bot import build_dispatcher
 
 logging.basicConfig(
@@ -48,11 +48,34 @@ async def drain_pending_telegram_updates(bot: Bot, dp) -> int:
     return processed
 
 
-async def sync_db_state_to_git() -> None:
-    """Atomically push `data/coraline_tracker.db` & `data/scraper_runs.log` to `origin/db-state`."""
+async def sync_db_state_to_git(db: Optional[Database] = None) -> None:
+    """Prune/compact SQLite & logs (30d retention) and atomically push to `origin/db-state`."""
     db_file = Path(settings.database_path)
     if not db_file.exists():
         return
+    log_file = db_file.parent / "scraper_runs.log"
+
+    try:
+        active_db = db or Database(db_file)
+        stats = await active_db.prune_and_compact(
+            retention_days=settings.log_retention_days,
+            max_db_bytes=settings.max_db_bytes,
+        )
+        rotate_run_log(
+            log_file,
+            retention_days=settings.log_retention_days,
+            max_bytes=settings.max_run_log_bytes,
+        )
+        if stats["deleted_runs"] or stats["deleted_site_logs"] or stats["vacuumed"]:
+            logger.info(
+                "Compacted DB before sync: deleted_runs=%d, deleted_site_logs=%d, vacuumed=%d, db_bytes=%d",
+                stats["deleted_runs"],
+                stats["deleted_site_logs"],
+                stats["vacuumed"],
+                stats["db_bytes"],
+            )
+    except Exception as exc:
+        logger.warning("Pre-sync DB/log compaction failed: %s", exc)
 
     def _push() -> None:
         idx_path = "/tmp/coraline_db_state_git_index"
@@ -111,7 +134,7 @@ async def run_once(sync_git_db: bool = False) -> None:
             await drain_pending_telegram_updates(bot, dp)
         await monitor.run_scan_pass(tick_index=0, force_all=True)
         if sync_git_db:
-            await sync_db_state_to_git()
+            await sync_db_state_to_git(db)
     finally:
         print(http_client.format_api_calls_summary(), flush=True)
         if bot:
@@ -167,7 +190,7 @@ async def run_daemon(
     async def _sync_db_locked() -> None:
         if sync_git_db:
             async with git_sync_lock:
-                await sync_db_state_to_git()
+                await sync_db_state_to_git(db)
 
     async def _scheduled_pass(is_initial: bool = False) -> None:
         nonlocal any_scan_failed, tick_counter
@@ -312,6 +335,11 @@ async def run_daemon(
                 log_file.parent.mkdir(parents=True, exist_ok=True)
                 with log_file.open("a", encoding="utf-8") as fh:
                     fh.write(session_summary_text + "\n\n")
+                rotate_run_log(
+                    log_file,
+                    retention_days=settings.log_retention_days,
+                    max_bytes=settings.max_run_log_bytes,
+                )
             except Exception:
                 pass
 

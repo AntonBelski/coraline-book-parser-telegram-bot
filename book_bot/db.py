@@ -1,12 +1,32 @@
 from __future__ import annotations
 
 import json
+import os
 import aiosqlite
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Optional
 
 from book_bot.models import BookOffer, ScraperSiteReport
+
+
+def _compact_summary_log(summary_log: str, max_len: int = 600) -> str:
+    """Keep concise pass header/status/error lines in SQLite while stdout keeps full logs."""
+    if not summary_log:
+        return ""
+    keep_prefixes = (
+        "SCAN PASS",
+        "STATUS",
+        "SUMMARY",
+        "ИТОГО ЗА ПРОГОН — ОШИБКИ",
+    )
+    picked = [
+        line.strip()
+        for line in summary_log.splitlines()
+        if line.strip().startswith(keep_prefixes)
+    ]
+    joined = "\n".join(picked) if picked else " ".join(summary_log.split())
+    return joined[:max_len]
 
 
 class Database:
@@ -356,6 +376,8 @@ class Database:
         failed = sum(1 for r in active if not r.success)
         now_iso = datetime.now(timezone.utc).isoformat()
 
+        compact_summary = _compact_summary_log(summary_log)
+
         async with aiosqlite.connect(self.db_path) as db:
             cur = await db.execute(
                 """
@@ -375,11 +397,12 @@ class Database:
                     failed,
                     total_offers_found,
                     new_offers_notified,
-                    summary_log,
+                    compact_summary,
                 ),
             )
             run_id = cur.lastrowid
             for rep in active:
+                err_msg = rep.error_message[:200] if rep.error_message else None
                 await db.execute(
                     """
                     INSERT INTO scan_run_site_logs (
@@ -393,9 +416,112 @@ class Database:
                         rep.region,
                         1 if rep.success else 0,
                         len(rep.offers),
-                        json.dumps(rep.urls_scraped, ensure_ascii=False),
-                        rep.error_message,
+                        "[]",
+                        err_msg,
                         now_iso,
                     ),
                 )
             await db.commit()
+
+    async def checkpoint_wal(self) -> None:
+        """Flush WAL pages into the main SQLite file before snapshots or pushes."""
+        if not self.db_path.exists():
+            return
+        async with aiosqlite.connect(self.db_path) as db:
+            await db.execute("PRAGMA wal_checkpoint(TRUNCATE);")
+            await db.commit()
+
+    async def prune_and_compact(
+        self,
+        retention_days: int = 30,
+        max_db_bytes: int = 45 * 1024 * 1024,
+        force_vacuum: bool = False,
+    ) -> dict[str, int]:
+        """
+        Prune scan_runs and scan_run_site_logs older than `retention_days` and VACUUM when
+        needed, never touching deduplication tables (seen_offers, notified_offers,
+        subscribers, site_schedule). Enforces `max_db_bytes` as a safety valve.
+        """
+        if not self.db_path.exists():
+            return {"deleted_runs": 0, "deleted_site_logs": 0, "vacuumed": 0, "db_bytes": 0}
+
+        cutoff_str = (
+            datetime.now(timezone.utc) - timedelta(days=max(1, retention_days))
+        ).strftime("%Y-%m-%d %H:%M:%S")
+
+        deleted_runs = 0
+        deleted_site_logs = 0
+        vacuumed = 0
+
+        async with aiosqlite.connect(self.db_path) as db:
+            cur1 = await db.execute(
+                "DELETE FROM scan_runs WHERE REPLACE(SUBSTR(finished_at, 1, 19), 'T', ' ') < ?;",
+                (cutoff_str,),
+            )
+            deleted_runs = cur1.rowcount if cur1.rowcount and cur1.rowcount > 0 else 0
+
+            cur2 = await db.execute(
+                """
+                DELETE FROM scan_run_site_logs
+                WHERE REPLACE(SUBSTR(logged_at, 1, 19), 'T', ' ') < ?
+                   OR run_id NOT IN (SELECT id FROM scan_runs);
+                """,
+                (cutoff_str,),
+            )
+            deleted_site_logs = cur2.rowcount if cur2.rowcount and cur2.rowcount > 0 else 0
+            await db.commit()
+
+            await db.execute("PRAGMA wal_checkpoint(TRUNCATE);")
+            page_count = int(
+                (await (await db.execute("PRAGMA page_count;")).fetchone() or (0,))[0]
+            )
+            freelist_count = int(
+                (await (await db.execute("PRAGMA freelist_count;")).fetchone() or (0,))[0]
+            )
+            file_bytes = self.db_path.stat().st_size if self.db_path.exists() else 0
+
+            need_vacuum = (
+                force_vacuum
+                or deleted_runs > 0
+                or deleted_site_logs > 0
+                or freelist_count > max(256, int(page_count * 0.1))
+                or file_bytes > max_db_bytes
+            )
+            if need_vacuum:
+                await db.execute("VACUUM;")
+                await db.execute("PRAGMA wal_checkpoint(TRUNCATE);")
+                vacuumed = 1
+
+            # Safety valve: trim oldest 25% of remaining run logs if still above max_db_bytes
+            for _ in range(3):
+                file_bytes = self.db_path.stat().st_size if self.db_path.exists() else 0
+                if file_bytes <= max_db_bytes:
+                    break
+                row = await (await db.execute("SELECT COUNT(*) FROM scan_runs;")).fetchone()
+                total_runs = int(row[0]) if row else 0
+                if total_runs <= 10:
+                    break
+                batch = max(1, total_runs // 4)
+                c_trim = await db.execute(
+                    "DELETE FROM scan_runs WHERE id IN (SELECT id FROM scan_runs ORDER BY id ASC LIMIT ?);",
+                    (batch,),
+                )
+                c_trim_logs = await db.execute(
+                    "DELETE FROM scan_run_site_logs WHERE run_id NOT IN (SELECT id FROM scan_runs);"
+                )
+                deleted_runs += c_trim.rowcount if c_trim.rowcount and c_trim.rowcount > 0 else 0
+                deleted_site_logs += (
+                    c_trim_logs.rowcount if c_trim_logs.rowcount and c_trim_logs.rowcount > 0 else 0
+                )
+                await db.commit()
+                await db.execute("VACUUM;")
+                await db.execute("PRAGMA wal_checkpoint(TRUNCATE);")
+                vacuumed = 1
+
+        final_bytes = self.db_path.stat().st_size if self.db_path.exists() else 0
+        return {
+            "deleted_runs": deleted_runs,
+            "deleted_site_logs": deleted_site_logs,
+            "vacuumed": vacuumed,
+            "db_bytes": final_bytes,
+        }

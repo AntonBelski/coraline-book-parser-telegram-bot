@@ -38,6 +38,15 @@ class Settings:
     base_scan_interval_minutes: int = field(
         default_factory=lambda: int(os.getenv("BASE_SCAN_INTERVAL_MINUTES", "5"))
     )
+    log_retention_days: int = field(
+        default_factory=lambda: max(1, int(os.getenv("LOG_RETENTION_DAYS", "30")))
+    )
+    max_run_log_bytes: int = field(
+        default_factory=lambda: max(100_000, int(os.getenv("MAX_RUN_LOG_BYTES", str(10 * 1024 * 1024))))
+    )
+    max_db_bytes: int = field(
+        default_factory=lambda: max(5_000_000, int(os.getenv("MAX_DB_BYTES", str(45 * 1024 * 1024))))
+    )
 
     # Anti-blocking / Proxy configuration
     proxy_urls: list[str] = field(
