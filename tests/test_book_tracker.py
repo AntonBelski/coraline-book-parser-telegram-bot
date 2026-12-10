@@ -619,6 +619,7 @@ async def test_send_offer_alert_uses_photo_and_falls_back(tmp_path, monkeypatch:
     assert ok is True
     assert len(calls) == 1
     assert calls[0][0] == "send_photo"
+    assert calls[0][1].get("has_spoiler") is True
     assert isinstance(calls[0][1]["photo"], BufferedInputFile)
     assert calls[0][1]["photo"].data[:3] == b"\xff\xd8\xff"  # converted from WebP to JPEG
     assert 'href="https://www.vinted.pl/items/123"' in calls[0][1]["caption"]
@@ -637,6 +638,7 @@ async def test_send_offer_alert_uses_photo_and_falls_back(tmp_path, monkeypatch:
     ok2 = await svc._send_offer_alert(12345, offer_no_img)
     assert ok2 is True
     assert len(calls) == 1 and calls[0][0] == "send_message"
+    assert calls[0][1].get("disable_web_page_preview") is True
 
 
 @pytest.mark.asyncio

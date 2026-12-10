@@ -541,6 +541,7 @@ class CoralineMonitorService:
                             photo=photo_payload,
                             caption=caption,
                             parse_mode="HTML",
+                            has_spoiler=True,
                         )
                         return True
                     except TelegramRetryAfter as exc:
@@ -562,7 +563,7 @@ class CoralineMonitorService:
                     chat_id=chat_id,
                     text=msg,
                     parse_mode="HTML",
-                    disable_web_page_preview=False,
+                    disable_web_page_preview=True,
                 )
                 return True
             except TelegramRetryAfter as exc:
